@@ -5,7 +5,7 @@ description: Finalizes a development branch by committing all pending changes, c
 
 # SDD Finalize — Commit and Complete Development Branch
 
-Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit twice: with the feature's slug and with a monthly version tag `vYY.MM.xx`.
+Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit twice (feature slug and monthly version tag `vYY.MM.xx`), then recommends pushing the branch and those tags so CI can build with the right tag.
 
 ## Model & Thinking
 
@@ -148,7 +148,7 @@ If Step 4 did merge locally into the main branch, first resolve the merge commit
 
 3. **Create the tag** on the merge commit: `git tag <slug> <merge-commit-sha>`. A lightweight tag is enough — this marks a feature's landing point for reference, not a release, so it doesn't need the annotation metadata (tagger, date, message) an annotated tag carries.
 
-4. **Do not push the tag.** Pushing is a shared-state operation outside this skill's scope, same as it is for branches/commits elsewhere in this process — leave it for the user or the existing push flow to do explicitly.
+4. **Do not push yet.** Pushing is a shared-state operation, so it is only done after the user agrees in Step 6.
 
 #### 5b — Monthly version tag `vYY.MM.xx`
 
@@ -160,6 +160,19 @@ This tag numbers the finalizes of the current month: the first finalize of a mon
 
 3. **Pick `xx`.** Keep only names matching exactly `^vYY\.MM\.[0-9]{1,2}$` (ignore anything else, e.g. `v26.11.beta`). `xx` = highest number found + 1, or 1 if none. Use the maximum rather than a count, so a deleted or skipped tag never causes an existing number to be reused.
 
-4. **Create the tag** on the same merge commit as 5a: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as 5a). Do not push it.
+4. **Create the tag** on the same merge commit as 5a: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as 5a). Do not push it yet — Step 6 handles that.
 
 Report the outcome in one line per tag ("Tag `<slug>` creat pe commit-ul de merge." / "Tag `vYY.MM.xx` creat pe commit-ul de merge.") or the reason one was skipped, per the Output and Context Rules above.
+
+### Step 6 — Recommend pushing the branch and the tags (local-merge outcome only)
+
+Same condition as Step 5: skip when Step 4 was not a local merge into the main branch. A PR or "keep as-is" leaves nothing new on main to publish.
+
+The merge and the tags exist only on this machine. GitHub Actions builds from what is on the remote, and a tag-triggered build needs the tag to arrive there together with the commit it points to — otherwise the build either never starts or runs without the right version. So recommend pushing both, but ask first: a push publishes to a shared remote and can't be cleanly undone, so it needs the user's explicit yes even though the recommendation is strong.
+
+1. Ask once, briefly, with push as the recommended answer: *"Fac push la `<main-branch>` și la tag-urile `<slug>` și `vYY.MM.xx` pe `origin`, ca GitHub Actions să poată face build cu tag-ul corect? (recomandat)"*. Name only the tags actually created in Step 5 — if one was skipped, leave it out.
+2. On yes, push the branch and exactly those tags in one command: `git push origin <main-branch> <slug> vYY.MM.xx`. Name the tags explicitly instead of using `--tags`, so unrelated local tags (old experiments, tags from other work) do not get published by accident. One command, so the commit and its tags reach the remote together.
+3. On no, don't push and don't ask again; say in one line that the push is left for the user, with the command they can run later.
+4. If the push is rejected (remote ahead, no permission, no `origin`), report the one-line cause and stop — do not force-push or pull/rebase on your own.
+
+Report the outcome in one line ("Push făcut: `<main-branch>`, `<slug>`, `vYY.MM.xx`." / "Push sărit la cererea ta." / the one-line failure cause), per the Output and Context Rules above.

@@ -1,6 +1,6 @@
 {
   "name": "sdd",
-  "version": "1.9.13",
+  "version": "1.9.14",
   "description": "Skills for spec driven development: design → ideate → spec → prd → plan → implement → verify.",
   "author": {
     "name": "Laurentiu Irimia"
