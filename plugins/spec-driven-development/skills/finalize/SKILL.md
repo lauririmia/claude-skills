@@ -5,7 +5,7 @@ description: Finalizes a development branch by committing all pending changes, c
 
 # SDD Finalize — Commit and Complete Development Branch
 
-Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit with the feature's slug.
+Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit twice: with the feature's slug and with a monthly version tag `vYY.MM.xx`.
 
 ## Model & Thinking
 
@@ -130,9 +130,13 @@ Follow that skill's instructions exactly from this point forward, but relay only
 
 ### Step 5 — Tag the merge commit (local-merge outcome only)
 
+Two tags go on the same merge commit: the feature slug (5a) and a monthly version tag (5b). They are independent — if 5a is skipped (name collision, or the user declines), still do 5b, because 5b counts finalizes and does not depend on the slug.
+
 If Step 4 resulted in anything other than a **local merge into the repo's main branch** (a PR, "keep as-is", or a discard), skip this step entirely — there is no new commit on the main branch yet to tag, or the branch is going away. A PR's eventual merge is out of this skill's control and out of scope here.
 
-If Step 4 did merge locally into the main branch, tag that merge commit with the feature's slug:
+If Step 4 did merge locally into the main branch, first resolve the merge commit sha (`git rev-parse HEAD` on the main branch right after the merge), then:
+
+#### 5a — Slug tag
 
 1. **Determine the slug.** Two sources, in order of preference:
    - The current branch name, if it carries the slug directly (branches created by `superpowers:using-git-worktrees` or other skills in this plugin are typically named after the slug, e.g. `auth-forms` or `feature/auth-forms`) — branch names never carry a feature-id prefix, only the slug.
@@ -146,4 +150,16 @@ If Step 4 did merge locally into the main branch, tag that merge commit with the
 
 4. **Do not push the tag.** Pushing is a shared-state operation outside this skill's scope, same as it is for branches/commits elsewhere in this process — leave it for the user or the existing push flow to do explicitly.
 
-Report the outcome in one line ("Tag `<slug>` creat pe commit-ul de merge.") or the reason it was skipped, per the Output and Context Rules above.
+#### 5b — Monthly version tag `vYY.MM.xx`
+
+This tag numbers the finalizes of the current month: the first finalize of a month gets `xx` = 1, the next 2, and so on. It gives a chronological, release-like marker next to the descriptive slug tag.
+
+1. **Build the prefix from today's date** (`date +%y.%m`): `YY` = last two digits of the current year, `MM` = month with a leading zero. Example: 30 November 2026 → `v26.11.`. Only `xx` has no leading zero (`v26.11.1`, `v26.11.12`).
+
+2. **Find the highest `xx` already used this month, locally and on the remote.** Collect names from `git tag -l 'vYY.MM.*'` and from `git ls-remote --tags origin 'refs/tags/vYY.MM.*'` (strip `refs/tags/` and any `^{}` suffix). Local tags alone can miss numbers pushed from another clone, which would hand out a number twice; the remote check closes that gap. If `ls-remote` fails (no `origin`, offline), continue with local tags only and mention it in one line — a failed lookup must not block the tag.
+
+3. **Pick `xx`.** Keep only names matching exactly `^vYY\.MM\.[0-9]{1,2}$` (ignore anything else, e.g. `v26.11.beta`). `xx` = highest number found + 1, or 1 if none. Use the maximum rather than a count, so a deleted or skipped tag never causes an existing number to be reused.
+
+4. **Create the tag** on the same merge commit as 5a: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as 5a). Do not push it.
+
+Report the outcome in one line per tag ("Tag `<slug>` creat pe commit-ul de merge." / "Tag `vYY.MM.xx` creat pe commit-ul de merge.") or the reason one was skipped, per the Output and Context Rules above.
