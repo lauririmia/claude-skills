@@ -76,17 +76,28 @@ Report only issues with confidence ≥ 80, as per the agent's standard threshold
 
 ### Step 3 — Technical review (Codex)
 
-`codex:review` is a slash command with `disable-model-invocation: true` and cannot be invoked via the `Skill` tool — instead, run the `codex` binary directly through the Bash tool, non-interactively, with a bounded timeout:
+`codex:review` is a slash command with `disable-model-invocation: true` and cannot be invoked via the `Skill` tool — instead, run the `codex` binary directly through the Bash tool, non-interactively, with the whole output redirected to a file:
 
 ```bash
-codex review --base <base>
+codex review --base <base> > "<out-file>" 2>&1; echo "exit=$?"
 ```
 
-Use the `<base>` branch from Step 1b. Pass **no prompt**: `codex review` rejects a prompt combined with `--base`, `--uncommitted` or `--commit` (it exits immediately with a usage error), so adding review instructions here would make the whole step fail. The default review already targets correctness and code quality. `--base` reviews everything the branch changed relative to the base (commits and tracked uncommitted edits); this is why Step 1b registers untracked files first.
+Use the `<base>` branch from Step 1b. For `<out-file>` use `codex.txt` inside the session scratchpad directory given in the environment context (fall back to `mktemp` if there is none). Pass **no prompt**: `codex review` rejects a prompt combined with `--base`, `--uncommitted` or `--commit` (it exits immediately with a usage error), so adding review instructions here would make the whole step fail. The default review already targets correctness and code quality. `--base` reviews everything the branch changed relative to the base (commits and tracked uncommitted edits); this is why Step 1b registers untracked files first.
 
 Use the Bash tool's `timeout` parameter set to 300000 (300 seconds / 5 minutes).
 
-If the `codex` binary is unavailable, the command exits non-zero (a usage error, auth failure, etc.), or it hits the timeout, report that the Codex review could not run and let the user decide whether to proceed to Step 4 without it or stop and fix Codex access first — do not silently skip this step or block indefinitely.
+**Why the redirect:** the review prints a long transcript (echoed diff, tool calls) and a tool-output hook truncates it, which used to force a second run. With everything in a file, stdout holds only the `exit=` line, so nothing is truncated and there is never a reason to re-run Codex. Run it exactly once and read the file instead.
+
+**Reading the result** — the file ends with a final `codex` block (summary, then `Full review comments:` with one `- [P<n>] title — path:lines` entry per finding, each followed by an indented explanation). Codex then repeats that same summary a second time at the very end, so a plain `tail` shows it twice. Extract the block once, stopping at the repeat:
+
+```bash
+n=$(grep -n '^codex$' "<out-file>" | tail -1 | cut -d: -f1)
+[ -n "$n" ] && tail -n +$((n+1)) "<out-file>" | awk 'NR==1{s=$0} NR>1&&$0==s{exit} {print}'
+```
+
+`grep -n '^- \[P' "<out-file>"` lists just the finding titles if a quick count is enough (each appears twice — de-duplicate). If the block is missing and there are no `- [P` lines, read the last ~30 lines of the file once to tell a clean "no issues" result from an unexpected format or an interrupted run.
+
+If the `codex` binary is unavailable, `exit=` is non-zero (a usage error, auth failure, etc. — the reason is in the file), or it hits the timeout, report that the Codex review could not run and let the user decide whether to proceed to Step 4 without it or stop and fix Codex access first — do not silently skip this step or block indefinitely.
 
 This pass catches defects that Claude may have missed — it has no plan context and reviews purely for technical correctness. Any findings Codex does return are advisory input into Step 5's overall PASS/FAIL determination alongside `verify`'s other checks — they don't auto-fail the run on their own, but weigh them the same way findings from `verify`'s other steps are weighed when producing the final verdict. When relaying its findings in Step 5, summarize each as a 1-2 line issue statement — do not paste Codex's raw output or full diff commentary into the chat.
 
