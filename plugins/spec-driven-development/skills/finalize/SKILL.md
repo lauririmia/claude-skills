@@ -5,7 +5,7 @@ description: Finalizes a development branch by committing all pending changes, c
 
 # SDD Finalize — Commit and Complete Development Branch
 
-Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit twice (feature slug and monthly version tag `vYY.MM.xx`), then recommends pushing the branch and those tags so CI can build with the right tag.
+Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit with the feature slug, then asks whether to push; only on yes does it add the monthly version tag `vYY.MM.xx` and push the branch and both tags together so CI can build with the right tag.
 
 ## Model & Thinking
 
@@ -128,19 +128,15 @@ This skill will then:
 
 Follow that skill's instructions exactly from this point forward, but relay only decision points and outcomes to the user, per the Output and Context Rules above.
 
-### Step 5 — Tag the merge commit (local-merge outcome only)
+### Step 5 — Tag the merge commit with the slug (local-merge outcome only)
 
-Two tags go on the same merge commit: the feature slug (5a) and a monthly version tag (5b). They are independent — if 5a is skipped (name collision, or the user declines), still do 5b, because 5b counts finalizes and does not depend on the slug.
+If Step 4 resulted in anything other than a **local merge into the repo's main branch** (a PR, "keep as-is", or a discard), skip Steps 5 and 6 entirely — there is no new commit on the main branch yet to tag, or the branch is going away. A PR's eventual merge is out of this skill's control and out of scope here.
 
-If Step 4 resulted in anything other than a **local merge into the repo's main branch** (a PR, "keep as-is", or a discard), skip this step entirely — there is no new commit on the main branch yet to tag, or the branch is going away. A PR's eventual merge is out of this skill's control and out of scope here.
-
-If Step 4 did merge locally into the main branch, first resolve the merge commit sha (`git rev-parse HEAD` on the main branch right after the merge), then:
-
-#### 5a — Slug tag
+If Step 4 did merge locally into the main branch, the feature branch is already merged and deleted by now. Resolve the merge commit sha (`git rev-parse HEAD` on the main branch right after the merge), then:
 
 1. **Determine the slug.** Two sources, in order of preference:
-   - The current branch name, if it carries the slug directly (branches created by `superpowers:using-git-worktrees` or other skills in this plugin are typically named after the slug, e.g. `auth-forms` or `feature/auth-forms`) — branch names never carry a feature-id prefix, only the slug.
-   - `docs/<feature-id>-<slug>-<file-id>-SPEC.md` / `docs/<feature-id>-<slug>-<file-id>-PLAN.md` / `docs/<feature-id>-<slug>-<file-id>-PLAN-N.md` files touched on this branch (`git diff --name-only <merge-base>...HEAD -- docs/`) — extract the slug by stripping the leading two-digit `<feature-id>-` prefix, the trailing `-SPEC`/`-PLAN`/`-PLAN-N` type suffix, AND the numeric `<file-id>` segment that remains just before that suffix (e.g. `03-auth-forms-9-PLAN-1.md` → strip `03-` and `-PLAN-1` → `auth-forms-9` → strip the trailing `-9` → `auth-forms`). The tag itself must be the bare slug — never include `<feature-id>` or `<file-id>`.
+   - The current branch name, if it carries the slug directly (branches created by `superpowers:using-git-worktrees` or other skills in this plugin are typically named after the slug, e.g. `auth-forms` or `feature/auth-forms`) — branch names never carry a feature-id prefix, only the slug. Read the name of the feature branch from before the merge, since it no longer exists.
+   - `docs/<feature-id>-<slug>-<file-id>-SPEC.md` / `docs/<feature-id>-<slug>-<file-id>-PLAN.md` / `docs/<feature-id>-<slug>-<file-id>-PLAN-N.md` files touched on this branch (`git diff --name-only <merge-base>...<merge-commit-sha> -- docs/`, or the same diff taken before the merge) — extract the slug by stripping the leading two-digit `<feature-id>-` prefix, the trailing `-SPEC`/`-PLAN`/`-PLAN-N` type suffix, AND the numeric `<file-id>` segment that remains just before that suffix (e.g. `03-auth-forms-9-PLAN-1.md` → strip `03-` and `-PLAN-1` → `auth-forms-9` → strip the trailing `-9` → `auth-forms`). The tag itself must be the bare slug — never include `<feature-id>` or `<file-id>`.
 
    If both sources point to the same slug, or only one source yields a slug, use it directly — no need to ask. If they disagree, or neither yields anything, ask the user once, briefly: *"Care e slug-ul feature-ului pentru tag? (ex: auth-forms)"* — do not let this block or unwind the merge that already happened; the tag can be added after the fact once you have an answer.
 
@@ -150,29 +146,28 @@ If Step 4 did merge locally into the main branch, first resolve the merge commit
 
 4. **Do not push yet.** Pushing is a shared-state operation, so it is only done after the user agrees in Step 6.
 
-#### 5b — Monthly version tag `vYY.MM.xx`
+Report the outcome in one line ("Tag `<slug>` creat pe commit-ul de merge.") or the reason it was skipped, per the Output and Context Rules above.
 
-This tag numbers the finalizes of the current month: the first finalize of a month gets `xx` = 1, the next 2, and so on. It gives a chronological, release-like marker next to the descriptive slug tag.
-
-1. **Build the prefix from today's date** (`date +%y.%m`): `YY` = last two digits of the current year, `MM` = month with a leading zero. Example: 30 November 2026 → `v26.11.`. Only `xx` has no leading zero (`v26.11.1`, `v26.11.12`).
-
-2. **Find the highest `xx` already used this month, locally and on the remote.** Collect names from `git tag -l 'vYY.MM.*'` and from `git ls-remote --tags origin 'refs/tags/vYY.MM.*'` (strip `refs/tags/` and any `^{}` suffix). Local tags alone can miss numbers pushed from another clone, which would hand out a number twice; the remote check closes that gap. If `ls-remote` fails (no `origin`, offline), continue with local tags only and mention it in one line — a failed lookup must not block the tag.
-
-3. **Pick `xx`.** Keep only names matching exactly `^vYY\.MM\.[0-9]{1,2}$` (ignore anything else, e.g. `v26.11.beta`). `xx` = highest number found + 1, or 1 if none. Use the maximum rather than a count, so a deleted or skipped tag never causes an existing number to be reused.
-
-4. **Create the tag** on the same merge commit as 5a: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as 5a). Do not push it yet — Step 6 handles that.
-
-Report the outcome in one line per tag ("Tag `<slug>` creat pe commit-ul de merge." / "Tag `vYY.MM.xx` creat pe commit-ul de merge.") or the reason one was skipped, per the Output and Context Rules above.
-
-### Step 6 — Recommend pushing the branch and the tags (local-merge outcome only)
+### Step 6 — Offer the push and add the monthly version tag (local-merge outcome only)
 
 Same condition as Step 5: skip when Step 4 was not a local merge into the main branch. A PR or "keep as-is" leaves nothing new on main to publish.
 
-The merge and the tags exist only on this machine. GitHub Actions builds from what is on the remote, and a tag-triggered build needs the tag to arrive there together with the commit it points to — otherwise the build either never starts or runs without the right version. So recommend pushing both, but ask first: a push publishes to a shared remote and can't be cleanly undone, so it needs the user's explicit yes even though the recommendation is strong.
+The merge and the slug tag exist only on this machine. GitHub Actions builds from what is on the remote, and a tag-triggered build needs the tag to arrive there together with the commit it points to — otherwise the build either never starts or runs without the right version. So recommend pushing, but ask first: a push publishes to a shared remote and can't be cleanly undone, so it needs the user's explicit yes even though the recommendation is strong.
 
-1. Ask once, briefly, with push as the recommended answer: *"Fac push la `<main-branch>` și la tag-urile `<slug>` și `vYY.MM.xx` pe `origin`, ca GitHub Actions să poată face build cu tag-ul corect? (recomandat)"*. Name only the tags actually created in Step 5 — if one was skipped, leave it out.
-2. On yes, push the branch and exactly those tags in one command: `git push origin <main-branch> <slug> vYY.MM.xx`. Name the tags explicitly instead of using `--tags`, so unrelated local tags (old experiments, tags from other work) do not get published by accident. One command, so the commit and its tags reach the remote together.
-3. On no, don't push and don't ask again; say in one line that the push is left for the user, with the command they can run later.
-4. If the push is rejected (remote ahead, no permission, no `origin`), report the one-line cause and stop — do not force-push or pull/rebase on your own.
+The monthly version tag `vYY.MM.xx` is **created only if the user agrees to the push**. It numbers the finalizes that were published in the current month, and is never left on the machine without a push.
+
+1. **Ask once, briefly,** with push as the recommended answer: *"Fac push la `<main-branch>` și la tag-ul `<slug>` pe `origin`, ca GitHub Actions să poată face build? Dacă da, adaug și tag-ul lunar `vYY.MM.xx`. (recomandat)"*. If the slug tag was skipped in Step 5, leave it out of the question and of the push command.
+
+2. **On no:** do not push and do not create the monthly tag; the slug tag stays local. Do not ask again. Say in one line that the push is left for the user, with the command they can run later (`git push origin <main-branch> <slug>`).
+
+3. **On yes, determine the monthly tag** (`vYY.MM.xx`: the first push of a month gets `xx` = 1, the next 2, and so on):
+   1. **Build the prefix from today's date** (`date +%y.%m`): `YY` = last two digits of the current year, `MM` = month with a leading zero. Example: 30 November 2026 → `v26.11.`. Only `xx` has no leading zero (`v26.11.1`, `v26.11.12`).
+   2. **Find the highest `xx` already used this month, locally and on the remote.** Collect names from `git tag -l 'vYY.MM.*'` and from `git ls-remote --tags origin 'refs/tags/vYY.MM.*'` (strip `refs/tags/` and any `^{}` suffix). Local tags alone can miss numbers pushed from another clone, which would hand out a number twice; the remote check closes that gap. If `ls-remote` fails (no `origin`, offline), the push would fail as well: do not create the monthly tag on an unverified number — report the one-line cause and stop, leaving the push for the user.
+   3. **Pick `xx`.** Keep only names matching exactly `^vYY\.MM\.[0-9]{1,2}$` (ignore anything else, e.g. `v26.11.beta`). `xx` = highest number found + 1, or 1 if none. Use the maximum rather than a count, so a deleted or skipped tag never causes an existing number to be reused.
+   4. **Create the tag** on the same merge commit as the slug tag: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as Step 5).
+
+4. **Push the branch and exactly those tags in one command:** `git push origin <main-branch> <slug> vYY.MM.xx`. Name the tags explicitly instead of using `--tags`, so unrelated local tags (old experiments, tags from other work) do not get published by accident. One command, so the commit and its tags reach the remote together.
+
+5. **If the push is rejected** (remote ahead, no permission, no `origin`), report the one-line cause and stop — do not force-push or pull/rebase on your own. If the monthly tag was already created, tell the user it is still local and can be removed with `git tag -d vYY.MM.xx`, so it does not block the numbering; do not delete it automatically.
 
 Report the outcome in one line ("Push făcut: `<main-branch>`, `<slug>`, `vYY.MM.xx`." / "Push sărit la cererea ta." / the one-line failure cause), per the Output and Context Rules above.
