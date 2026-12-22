@@ -317,6 +317,27 @@ test_check_repo_state_refused() {
 docs/renamed.md" "$(printf '%s\n' "$C_OUT" | sed -n '2,$p')" "rename listed as two separate paths"
 }
 
+test_ambiguous_branch_tag() {
+  local r head
+  r=$(mk_loop_repo)
+  head=$(git -C "$r" rev-parse refs/heads/main)
+  git -C "$r" tag main refs/heads/main
+  git -C "$r" checkout -q main
+  run_fn "$r" show_state
+  assert_refused "ambiguous: branch main with tag main is refused"
+  git -C "$r" checkout -q feature/x
+  run_fn "$r" show_state
+  assert_eq 0 "$C_RC" "ambiguous: feature branch still accepted with tag main"
+  assert_eq "feature/x" "$(printf '%s\n' "$C_OUT" | sed -n 1p | cut -d'|' -f2)" "ambiguous: branch name is not heads/-prefixed"
+  git -C "$r" tag feature/x feature/x
+  run_fn "$r" show_state
+  assert_eq "feature/x" "$(printf '%s\n' "$C_OUT" | sed -n 1p | cut -d'|' -f2)" "ambiguous: tag named like the branch does not alter BRANCH"
+  git -C "$r" branch -q develop refs/heads/main
+  git -C "$r" branch -q origin/develop refs/heads/main
+  (cd "$r" && set_origin_head develop)
+  run_fn "$r" resolve_review_base
+  assert_eq "0 develop $head" "$C_RC $C_OUT" "ambiguous: base name from origin/HEAD is not remotes/-prefixed"
+}
 mk_submodule_repo() {
   local r sub
   r=$(mk_loop_repo)
@@ -385,6 +406,7 @@ test_plan_path_refused
 test_resolve_review_base
 test_check_repo_state_ok
 test_check_repo_state_refused
+test_ambiguous_branch_tag
 test_submodules
 test_check_tools
 

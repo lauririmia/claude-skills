@@ -172,8 +172,10 @@ validate_plan_path() {
 # always a local branch). Returns 2 with a reason on stderr if none resolves.
 resolve_review_base() {
   local ref name commit candidate_origin=""
-  if ref=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null); then
-    candidate_origin="${ref#origin/}"
+  # Full ref, not --short: --short yields "remotes/origin/x" when a local
+  # branch "origin/x" makes the short name ambiguous.
+  if ref=$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null); then
+    candidate_origin="${ref#refs/remotes/origin/}"
   fi
   for name in "$candidate_origin" main master; do
     [ -n "$name" ] || continue
@@ -186,6 +188,16 @@ resolve_review_base() {
   return 2
 }
 
+# current_branch: prints the checked-out branch name, or returns 1 if HEAD is
+# detached. Reads the full ref and strips only the literal "refs/heads/" prefix:
+# --short prints "heads/<name>" when a tag of the same name exists, which would
+# bypass the protected-branch and base-branch comparisons.
+current_branch() {
+  local ref
+  ref=$(git symbolic-ref -q HEAD 2>/dev/null) || return 1
+  printf '%s\n' "${ref#refs/heads/}"
+}
+
 # check_repo_state: sets REPO_ROOT, BRANCH, START_HEAD, BASE_NAME, BASE_COMMIT and
 # DIRTY_FILE (a temp file listing the initially dirty paths, one per line; the
 # caller removes it), then cds to REPO_ROOT. Returns 0, or 2 with the reason.
@@ -193,7 +205,7 @@ check_repo_state() {
   local base
   REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) \
     || { _vrl_err "not inside a git worktree"; return 2; }
-  BRANCH=$(git symbolic-ref -q --short HEAD 2>/dev/null) \
+  BRANCH=$(current_branch) \
     || { _vrl_err "HEAD is detached; check out a named branch"; return 2; }
   START_HEAD=$(git rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null) \
     || { _vrl_err "branch '$BRANCH' has no commits (unborn branch)"; return 2; }
@@ -1376,7 +1388,7 @@ check_postconditions() {
   cur=$(git rev-parse --show-toplevel 2>/dev/null)
   [ "$cur" = "$REPO_ROOT" ] \
     || { _vrl_pc_fail "$phase" "repository root changed (was '$REPO_ROOT', now '$cur')"; return 2; }
-  cur=$(git symbolic-ref -q --short HEAD 2>/dev/null) \
+  cur=$(current_branch) \
     || { _vrl_pc_fail "$phase" "HEAD became detached (was on '$BRANCH')"; return 2; }
   [ "$cur" = "$BRANCH" ] \
     || { _vrl_pc_fail "$phase" "branch switched from '$BRANCH' to '$cur'"; return 2; }
