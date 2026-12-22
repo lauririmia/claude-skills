@@ -308,4 +308,24 @@ git commit -m "feat(sdd): verify-revise-loop script skeleton and argument parsin
 
 ## Feasibility gate results
 
-_Filled in by Task 1._
+Run date: 2026-12-22. `claude --version`: 2.1.352 (Claude Code). The real `sdd@claude-skills` 1.9.16 (user scope) was installed during all runs. Throwaway plugin `sdd` (skills `verify`, `revise`) was loaded with `--plugin-dir`.
+
+Environment note: all runs were made through the Bash tool of an outer Claude Code session. Step 2 ran in the foreground of that tool (stdin `</dev/null`, `CLAUDECODE` still set by the outer session, so it is not a pure terminal run). Step 3 ran with `unset CLAUDECODE` and `run_in_background: true`.
+
+Commands (`$G` = throwaway plugin dir, cwd = repo root):
+
+- Step 2 (nonce `8b207f33c38fd811`, session `7fa42580-7e2c-40a9-a3a9-c5aaf3698a0e`):
+  - `claude -p --session-id <uuid> --plugin-dir $G/ --permission-mode bypassPermissions --output-format text "/sdd:verify 8b207f33c38fd811 --loop" </dev/null`
+  - `claude -p --resume <uuid> --plugin-dir $G/ --permission-mode bypassPermissions --output-format text "/sdd:revise --loop" </dev/null`
+  - Observed: verify text output was only the final message `SUBAGENT-ANSWER: SUBAGENT-OK`. Text mode prints just the last assistant message, so `GATE-VERIFY-MARKER` was not in stdout. It was confirmed in the session transcript (`GATE-VERIFY-MARKER 8b207f33c38fd811`) and in a stream-json rerun (nonce `4851b0052bc8d93f`: marker present, `Agent` tool_use present, `SUBAGENT-OK` present). Revise output: `GATE-REVISE-MARKER` and `REVISE-SAW: 8b207f33c38fd811`.
+  - The verify marker string exists only in the throwaway skill, so the throwaway won over the installed sdd.
+- Step 3 (nonce `a235ce66e96a9979`), after `unset CLAUDECODE`, Bash `run_in_background: true`: same two commands, verify with `--output-format stream-json --verbose`, revise with `text`. Both exited 0. Observed: `GATE-VERIFY-MARKER a235ce66e96a9979` in the stream, `SUBAGENT-OK` in the stream, revise output `GATE-REVISE-MARKER` and `REVISE-SAW: a235ce66e96a9979`.
+
+Results:
+
+- (a) PASS: both gate markers observed, throwaway wins over installed plugin. Caveat: in `--output-format text` only the last message is printed, so the verify marker is visible via transcript or stream-json, not in plain text stdout. Later tasks must not assert on intermediate markers in text output.
+- (b) PASS: `REVISE-SAW` echoed the nonce from the resumed conversation.
+- (c) PASS: `SUBAGENT-OK` returned in print mode via the `Agent` tool.
+- (d) PASS: same markers from inside a Claude Code session (background, `CLAUDECODE` unset); process started and exited 0.
+
+Decision: GO.
