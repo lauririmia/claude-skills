@@ -63,6 +63,11 @@ test_revise_legacy_plan_gets_test_commands() {
   assert_true "revise fix subagent reports its regression command" $?
 }
 
+test_revise_persists_resolved_test_commands() {
+  grep -n "TO CONFIRM.*resolved in Step 1" "$REVISE" > /dev/null
+  assert_true "revise writes Step 1's resolved value over a TO CONFIRM entry in Step 2c.1" $?
+}
+
 test_implement_fix_stall_asks_user() {
   grep -n "fix subagent.*never taken over inline" "$IMPLEMENT" > /dev/null
   assert_true "implement: second-stalled fix subagent is never taken over inline" $?
@@ -87,6 +92,7 @@ test_loop_skill "$IMPLEMENT" "implement/SKILL.md"
 test_loop_skill "$REVISE" "revise/SKILL.md"
 test_revise_rereads_test_commands
 test_revise_legacy_plan_gets_test_commands
+test_revise_persists_resolved_test_commands
 test_plan_override_9
 test_implement_fix_stall_asks_user
 
