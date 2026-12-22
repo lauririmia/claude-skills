@@ -28,6 +28,33 @@ No plan file path is required as an argument — the plan is deduced from contex
 
 Unlike other `sdd:*` skills, do **not** ask the user to run `/clear` first. This skill is meant to run in the same session, immediately after `/sdd:verify`, because Step 1 depends on reading the REVISE verdict directly from the conversation. Asking to clear would destroy the only reliable source for the problem list.
 
+## Loop mode
+
+Loop mode is entered only when the arguments are exactly `--loop` (that single token and nothing else). It is used by `scripts/verify-revise-loop.sh`, which resumes the same session after a loop-mode `/sdd:verify` and parses this skill's output. A pasted problem description that contains `--loop` among other text is manual mode. With any other arguments, ignore this section: the manual flow below is unchanged.
+
+In loop mode:
+
+- **Step 1** reads the issues from the loop-mode `/sdd:verify` earlier in this same (resumed) session, i.e. its `SDD-LOOP-ISSUE: <n> <TYPE> <key> <title>` lines, and keeps only the blocking ones: types `PLAN`, `DOD`, `P0`, `P1`, `P2`. P3 issues are not addressed: no investigation, no fix, no disposition line. The ordinal of an issue is its `<n>` from verify. The plan path is still deduced as in Step 1; the test commands are resolved only so that new regression commands can be added to the plan's `## Test Commands`.
+- **Steps 2a-2c run as usual**, one issue at a time, with these differences:
+  - In 2c the issue log's `## Verification` section is not touched: the script owns it, so this skill does not touch it. The `## What was built` update stays as in manual mode (and `## What's new in the app` only if user-facing behavior changed). The plan update and the regression command recorded in `## Test Commands` also stay.
+  - Every blocking issue must end classified as exactly one of `FIXED` (REAL and fixed) or `NOT_REAL`.
+  - If an investigation or a fix fails or cannot finish, the whole response becomes `SDD-LOOP-REVISED: ERROR <reason>` (see below).
+- **Steps 3 and 4 are replaced** by the disposition lines and the final line below. Do not run any tests (the script runs them), do not launch the test runner, and do not print the Step 4 report or the re-verify recommendation.
+- **No questions.** The skill is non-interactive: every point where it would ask the user (the plan path cannot be deduced, a test command is missing or ambiguous, any other ask-point) becomes a final `SDD-LOOP-REVISED: ERROR <reason>` line instead, with no question to the user.
+- **Marker lines.** The markers must be in the FINAL assistant message (the script reads only the last message), each on its own line starting at column 0, outside any code fence:
+  1. One `SDD-LOOP-DISPOSITION: <n> FIXED|NOT_REAL <reason>` line per blocking issue, exactly one per ordinal, where `<n>` is the issue's ordinal from verify as a canonical decimal (no leading zeros). Never a disposition for a P3 issue or for an ordinal that is not blocking, and never two for the same ordinal. `<reason>` is a short, non-empty, single-line English sentence.
+  2. `SDD-LOOP-REVISED: <fixed> <not_real> <total>` as the very last non-empty line of the message, exactly once, with nothing after it: `<fixed>` is the number of FIXED dispositions, `<not_real>` the number of NOT_REAL dispositions, `<total>` the number of blocking issues (so `<fixed> + <not_real> = <total>`), all canonical decimals with no leading zeros.
+  3. Instead of the above, on any failure or ask-point: a single line `SDD-LOOP-REVISED: ERROR <reason>` (English, single line) as the very last non-empty line, with no `SDD-LOOP-REVISED: <fixed> ...` line.
+- **Language.** Dialogue stays in Romanian, but the `<reason>` text of every marker line is English.
+
+Example (final lines of the message):
+
+```
+SDD-LOOP-DISPOSITION: 1 FIXED The null check was missing in the parser and is now covered by a regression test
+SDD-LOOP-DISPOSITION: 2 NOT_REAL The reported race does not exist: the lock is held for the whole update
+SDD-LOOP-REVISED: 1 1 2
+```
+
 ## Output and Context Rules
 
 These rules govern everything this skill prints to the main conversation — subagent dispatch prompts (Steps 2a, 2c, 3) go to a clean subagent context and are unaffected.
