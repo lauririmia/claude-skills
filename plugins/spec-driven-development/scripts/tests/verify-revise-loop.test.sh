@@ -2105,6 +2105,12 @@ test_update_issue_log_heading_count() {
   assert_eq 2 "$R2_RC" "update_issue_log: rename failure -> 2"
   assert_true "update_issue_log: rename failure -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
   assert_eq "01-x-1-ISSUE-2-LOG.md 01-x-3-PLAN-2.md plan.md " "$(ls "$r/docs" | sort | tr '\n' ' ')" "update_issue_log: no temp file after rename failure"
+  # a write that fails midway (after the heading, inside the body pipeline) fails closed
+  printf '%s' "$LOG_ORIG" > "$log"; cp "$log" "$r/orig"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; printf() { if [ "${1:-}" = "%s%s" ] && [ "${2:-}" = Verified ]; then return 1; fi; builtin printf "$@"; }; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 2 "$R2_RC" "update_issue_log: mid-write failure -> 2"
+  assert_true "update_issue_log: mid-write failure -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
+  assert_eq "01-x-1-ISSUE-2-LOG.md 01-x-3-PLAN-2.md plan.md " "$(ls "$r/docs" | sort | tr '\n' ' ')" "update_issue_log: no temp file after mid-write failure"
 }
 
 test_render_verification() {

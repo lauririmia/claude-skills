@@ -675,7 +675,7 @@ EOF_R
 # byte. The new file is written next to the original, given its permissions and moved
 # over it with mv. Any failure leaves the log untouched: status 2 (phase issue-log).
 update_issue_log() {
-  local log="${1:-}" dir base tmp mode outcome count line hasnl state eol nl body bl pend
+  local log="${1:-}" dir base tmp mode outcome count line hasnl state eol nl body bl pend wf
   if [ ! -f "$log" ] || [ ! -r "$log" ]; then
     _vrl_err "cannot read the issue log '$log'"; return 2
   fi
@@ -694,7 +694,7 @@ update_issue_log() {
     || { _vrl_err "cannot create a temporary file next to '$log'"; return 2; }
   ISSUE_LOG_TMP=$tmp
   body=$(render_verification "$outcome")
-  state=before; eol=""; pend=""
+  state=before; eol=""; pend=""; wf=0
   {
     while :; do
       if IFS= read -r line; then hasnl=1
@@ -708,26 +708,27 @@ update_issue_log() {
           case "$line" in
             '## Verification'|'## Verification'$'\r')
               eol=$'\n'; [ "$line" = '## Verification' ] || eol=$'\r\n'
-              printf '## Verification%s%s' "$eol" "$eol"
-              printf '%s\n' "$body" | while IFS= read -r bl; do printf '%s%s' "$bl" "$eol"; done
+              printf '## Verification%s%s' "$eol" "$eol" || { wf=1; break; }
+              while IFS= read -r bl; do printf '%s%s' "$bl" "$eol" || { wf=1; break; }; done <<<"$body"
+              [ "$wf" = 0 ] || break
               state=in ;;
-            *) printf '%s%s' "$line" "$nl" ;;
+            *) printf '%s%s' "$line" "$nl" || { wf=1; break; } ;;
           esac ;;
         in)
           case "$line" in
             '## '*)
-              if [ -n "$pend" ]; then printf '%s' "$pend"; else printf '%s' "$eol"; fi
-              printf '%s%s' "$line" "$nl"
+              if [ -n "$pend" ]; then printf '%s' "$pend"; else printf '%s' "$eol"; fi || { wf=1; break; }
+              printf '%s%s' "$line" "$nl" || { wf=1; break; }
               state=after ;;
             ''|$'\r') pend="$pend$line$nl" ;;
             *) pend="" ;;
           esac ;;
-        *) printf '%s%s' "$line" "$nl" ;;
+        *) printf '%s%s' "$line" "$nl" || { wf=1; break; } ;;
       esac
-    done < "$log"
-    [ "$state" != in ] || printf '%s' "$pend"
-  } > "$tmp" 2>/dev/null
-  if [ ! -s "$tmp" ] || [ "$(_vrl_count_headings "$tmp")" != 1 ]; then
+    done < "$log" || wf=1
+    [ "$state" != in ] || printf '%s' "$pend" || wf=1
+  } > "$tmp" 2>/dev/null || wf=1
+  if [ "$wf" != 0 ] || [ ! -s "$tmp" ] || [ "$(_vrl_count_headings "$tmp")" != 1 ]; then
     rm -f "$tmp"
     _vrl_err "cannot build the updated issue log for '$log'"; return 2
   fi
