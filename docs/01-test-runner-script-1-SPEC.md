@@ -30,7 +30,7 @@ Blank lines and lines starting with `#` are ignored. Validation before anything 
 - `results` — one line per finished command, written by the runner only: `<id> <exit-code> <cmd>`.
 The umask is not changed for the test commands themselves; only the run directory is private.
 
-**Execution.** Each command runs in a fresh `bash -o pipefail -c "<cmd>"` from the repo root, stdin from `/dev/null`, stdout+stderr redirected to its `.out` file, in its own process group (the script enables job control with `set -m`, starts the command as a background job and `wait`s for it), so cancellation can kill the whole tree. Commands must be independently executable and terminating (no `cd`/`export` carried between lines, no watch mode, no servers). `/dev/null` is a partial safeguard only.
+**Execution.** Each command runs in a fresh `bash -o pipefail -c "<cmd>"` from the repo root, stdin from `/dev/null`, stdout+stderr redirected to its `.out` file, in its own process group (the script enables job control with `set -m`, starts the command as a background job and `wait`s for it), so cancellation can kill the whole tree. Commands must be independently executable and terminating (no `cd`/`export` carried between lines, no watch mode, no servers). Each command must exit 0 exactly when its check succeeds: any other exit is classified as FAIL (or ERROR for 126/127), so a "must find nothing" check is written negated, e.g. `! grep -rn ...`. `/dev/null` is a partial safeguard only. **Stopped commands:** if `wait` returns because the command's job was stopped (e.g. it sent itself `SIGSTOP`; detected with `jobs -sp`), the script terminates its process group (`TERM` + `CONT`, up to 5 seconds, then `KILL`), reaps it, and records the original `wait` status as FAIL before the next command starts, so commands never overlap. Background processes left by a command that exited normally are neither waited for nor killed.
 
 **Outcome per command:**
 - exit 0 → pass;
@@ -63,7 +63,7 @@ VERDICT: PASS|FAIL|ERROR
 
 **Script exit code:** 0 = PASS, 1 = FAIL, 3 = ERROR. The main agent accepts a result only when the background task has completed, its stdout has exactly one unprefixed `VERDICT:` line, and the pair matches: `0/PASS`, `1/FAIL`, `3/ERROR`. Every other combination (missing verdict, two verdicts, mismatched exit code such as 137 with PASS) is ERROR and dispatches no fix. Once a verdict is printed the runner ignores further signals, so it cannot print a second one.
 
-**Cancellation:** on `TERM`/`INT` the script sends `TERM` to the running command's process group, waits up to 5 seconds, then sends `KILL` to any survivor in the group, records the interruption in `results`, prints `VERDICT: ERROR` and exits 3. A descendant that left the process group itself may survive (documented limitation).
+**Cancellation:** on `TERM`/`INT` the script sends `TERM` (followed by `CONT`, so stopped processes receive it) to the running command's process group, waits up to 5 seconds, then sends `KILL` to any survivor in the group, records the interruption in `results`, prints `VERDICT: ERROR` and exits 3. A descendant that left the process group itself may survive (documented limitation).
 
 ### Skill changes
 **`sdd:implement` Step 4 and `sdd:revise` Step 3 — the test run:**
@@ -85,7 +85,7 @@ The rule "never run tests inline" becomes "never read raw test output inline". B
 
 **Text cleanup.** Remove every reference to the testing subagent: `implement/SKILL.md` Timeout & Escalation section (keep it for implementation/fix), the Step 3 → Step 4 transition, the global rules about inline tests and Phase B ownership; the same in `revise/SKILL.md`.
 
-**`sdd:plan` OVERRIDE 9.** `Feature tests` and `Full suite` contain only executable, non-interactive, terminating, single-line shell commands, each runnable on its own from the repo root; `Feature tests` also includes automated verification commands; manual checks go in a separate list outside `## Test Commands`.
+**`sdd:plan` OVERRIDE 9.** `Feature tests` and `Full suite` contain only executable, non-interactive, terminating, single-line shell commands, each runnable on its own from the repo root; `Feature tests` also includes automated verification commands; every command exits 0 exactly when its check succeeds (a "must find nothing" check is written negated, e.g. `! grep`); manual checks go in a separate list outside `## Test Commands`. In `implement` and `revise` Step 1, a per-task verification command whose success is a non-zero exit is never copied as-is: it is negated only when the plan states the expected result unambiguously, otherwise the user is asked.
 
 **sdd version** gets a patch bump.
 
@@ -107,6 +107,7 @@ The rule "never run tests inline" becomes "never read raw test output inline". B
 - Malformed commands file (no `full:`, two `full:`, unknown prefix, empty command, comment-only command such as `full: # TODO`, missing file) → exit 3, nothing executed.
 - Infrastructure: unwritable `TMPDIR` → exit 3; `results` made unwritable between two commands (e.g. replaced by a read-only file) → exit 3, never PASS; `TMPDIR` containing a newline → pre-execution ERROR; relative `TMPDIR` from a nested directory with `full: mktemp` → PASS (children get the exported absolute path).
 - Interrupt: `TERM` and `INT` during a command that has a child and a grandchild → exit 3, `VERDICT: ERROR`, both descendants gone; a child that ignores `TERM` is gone after the grace period.
+- Stopped command: a command that sends itself `SIGSTOP` → recorded as FAIL, its process group is gone before the next command starts, verdict FAIL.
 - Identical Phase A and `full:` command → Phase B still runs.
 - A failing command printing 15 long multibyte lines → stdout within 3,072 bytes and the excerpt terminator present.
 - A commands file with valid lines before a malformed last line → exit 3, nothing executed.
