@@ -232,8 +232,9 @@ ${SPEC_CONTENT}
 Identify concrete flaws: missing requirements, ambiguous behavior, security implications, wrong assumptions, scope creep risks, simpler alternatives. For each flaw, give a one-line fix. Do NOT modify any files. End your reply with EXACTLY one line: \`VERDICT: APPROVED\` if the spec is sound enough to proceed to implementation planning, or \`VERDICT: REVISE\` if it still has material problems."
 
 codex exec --json -o /tmp/codex-verdict.txt "$REVIEW_PROMPT" \
-  2>/dev/null | grep '"type":"thread.started"'
+  < /dev/null 2>/dev/null | grep '"type":"thread.started"'
 ```
+**Always close stdin with `< /dev/null`** (here and in every `codex exec` call below). When stdin is not a terminal, `codex exec` waits to read it before starting, and under Claude Code the Bash tool's stdin can be a socket that never closes: the call then hangs forever without even creating a Codex session.
 Parse `thread_id` from `{"type":"thread.started","thread_id":"..."}`. Critique is in `/tmp/codex-verdict.txt`.
 
 ### Rounds 2..MAX — resume same session
@@ -248,7 +249,7 @@ ${SPEC_CONTENT}
 ---
 
 Re-review — check whether your prior findings are addressed and flag anything new. End with VERDICT: APPROVED or VERDICT: REVISE." \
-  2>/dev/null >/dev/null
+  < /dev/null 2>/dev/null >/dev/null
 ```
 
 ### Each round
