@@ -1098,15 +1098,35 @@ _vrl_manifest_body() {
   printf 'H %s\n' "$head" > "$raw" || { _vrl_err "cannot write the manifest"; return 2; }
   : > "$gl"
   git ls-files -s -z > "$lsf" 2>/dev/null || { _vrl_err "git ls-files failed"; return 2; }
-  while IFS= read -r -d '' rec; do
-    meta=${rec%%$'\t'*}
-    path=${rec#*$'\t'}
-    set -- $meta
-    mode="$1" blob="${2:-}" stage="${3:-}"
-    hp=$(_vrl_hex "$path")
-    printf 'I %s %s %s %s\n' "$mode" "$blob" "$stage" "$hp" >> "$raw"
-    if [ "$mode" = 160000 ]; then printf '%s\n' "$hp" >> "$gl"; fi
-  done < "$lsf"
+  # One streaming pass: od hexes the whole NUL-separated stream, awk splits it
+  # into records (00 ends a record, the first 09 ends the ASCII meta part).
+  od -An -v -tx1 < "$lsf" | LC_ALL=C awk -v raw="$raw" -v gl="$gl" '
+    BEGIN {
+      d = "0123456789"; f = "abcdef"
+      for (i = 0; i < 10; i++) dec[sprintf("3%d", i)] = substr(d, i + 1, 1)
+      for (i = 0; i < 6; i++) dec["6" substr("123456", i + 1, 1)] = substr(f, i + 1, 1)
+      dec["20"] = " "
+      inpath = 0; meta = ""; ph = ""
+    }
+    {
+      for (i = 1; i <= NF; i++) {
+        b = $i
+        if (b == "00") {
+          n = split(meta, m, " ")
+          printf "I %s %s %s %s\n", m[1], (n > 1 ? m[2] : ""), (n > 2 ? m[3] : ""), ph >> raw
+          if (m[1] == "160000") print ph >> gl
+          inpath = 0; meta = ""; ph = ""
+        } else if (inpath) {
+          ph = ph b
+        } else if (b == "09") {
+          inpath = 1
+        } else {
+          meta = meta dec[b]
+        }
+      }
+    }
+    END { close(raw); close(gl) }
+  ' || { _vrl_err "cannot encode the index"; return 2; }
   git status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none > "$stf" 2>/dev/null \
     || { _vrl_err "git status failed"; return 2; }
   while IFS= read -r -d '' rec; do

@@ -2646,4 +2646,68 @@ test_unverified_paths_next_verify
 test_unverified_paths_fallback
 
 
+# Reference (old per-path) encoding of the tracked-index records, for golden comparison.
+ref_index_records() {
+  local rec meta path hp mode blob stage
+  while IFS= read -r -d '' rec; do
+    meta=${rec%%$'\t'*}
+    path=${rec#*$'\t'}
+    set -- $meta
+    mode="$1" blob="${2:-}" stage="${3:-}"
+    hp=$(printf '%s' "$path" | od -An -v -tx1 | tr -d ' \n')
+    printf 'I %s %s %s %s\n' "$mode" "$blob" "$stage" "$hp"
+  done < <(git ls-files -s -z)
+}
+
+# mk_awkward_repo <n>: awkward names, many identical-content files, <n> extra files.
+mk_awkward_repo() {
+  local d i
+  d=$(mk_repo)
+  (
+    cd "$d" || exit 1
+    git config user.email t@example.com
+    git config user.name t
+    printf 'same\n' > "sp ace.txt"
+    printf 'same\n' > "$(printf 'tab\there.txt')"
+    printf 'same\n' > "$(printf 'new\nline.txt')"
+    printf 'same\n' > "$(printf 'trail \n.txt')"
+    printf 'same\n' > "uni-é-ü.txt"
+    printf '0123456789abcdef0123456789abcdef0123456789abcdef\n' > "blk.txt"
+    mkdir -p "d d"
+    printf 'same\n' > "d d/x y.txt"
+    i=0
+    while [ "$i" -lt "${1:-0}" ]; do printf 'same\n' > "f$i.txt"; i=$((i + 1)); done
+    git add -A
+    git commit -q -m init
+  ) >/dev/null 2>&1
+  printf '%s\n' "$d"
+}
+
+test_manifest_batched_hex() {
+  local d bin n_small n_big
+  d=$(mk_awkward_repo 5)
+  ( cd "$d" && LC_ALL=C ref_index_records | LC_ALL=C sort > "$TEST_ROOT/ref.I" )
+  mf "$d" "$TEST_ROOT/bh.m"
+  grep '^I ' "$TEST_ROOT/bh.m" > "$TEST_ROOT/bh.I"
+  assert_true "batched hex: index records byte-identical to per-path reference" "$(cmp -s "$TEST_ROOT/ref.I" "$TEST_ROOT/bh.I"; echo $?)"
+  assert_true "batched hex: reference is non-empty" "$([ -s "$TEST_ROOT/ref.I" ]; echo $?)"
+
+  bin="$TEST_ROOT/odbin"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho x >> "$OD_COUNT_FILE"\nexec "%s" "$@"\n' "$(command -v od)" > "$bin/od"
+  chmod +x "$bin/od"
+  : > "$TEST_ROOT/od.small"
+  ( cd "$d" && PATH="$bin:$PATH" OD_COUNT_FILE="$TEST_ROOT/od.small" write_manifest "$TEST_ROOT/bh.s" )
+  n_small=$(wc -l < "$TEST_ROOT/od.small" | tr -d ' ')
+  d=$(mk_awkward_repo 300)
+  : > "$TEST_ROOT/od.big"
+  ( cd "$d" && PATH="$bin:$PATH" OD_COUNT_FILE="$TEST_ROOT/od.big" write_manifest "$TEST_ROOT/bh.b" )
+  n_big=$(wc -l < "$TEST_ROOT/od.big" | tr -d ' ')
+  assert_eq "$n_small" "$n_big" "batched hex: od launches do not grow with tracked files ($n_small vs $n_big)"
+  ( cd "$d" && LC_ALL=C ref_index_records | LC_ALL=C sort > "$TEST_ROOT/ref2.I" )
+  grep '^I ' "$TEST_ROOT/bh.b" > "$TEST_ROOT/bh2.I"
+  assert_true "batched hex: 300-file manifest byte-identical to reference" "$(cmp -s "$TEST_ROOT/ref2.I" "$TEST_ROOT/bh2.I"; echo $?)"
+}
+test_manifest_batched_hex
+
 test_summary
