@@ -126,6 +126,10 @@ Rules: everything outside the `## Verification` section's content is preserved b
 - Step 6 (issue log) and Step 7 (finalize offer) are skipped — the script owns the `## Verification` section.
 - After the usual report, it emits `SDD-LOOP-BASE: <branch> <commit>` (the base it resolved in Step 1b and reviewed against), then one `SDD-LOOP-ISSUE:` line per issue from Steps 2–4, numbered `1, 2, …` in order, then `SDD-LOOP-VERDICT:` as the final line. Titles are in English. Verify must not modify tracked or untracked files other than its Step 1b `git add -N` registrations (the script enforces this). Key: Codex → the file path from `— path:lines` (lines dropped; `unknown` if absent); DoD → the item label, spaces replaced by `-`; PLAN → the affected file path, or `plan`. PASS/REVISE is decided as today; the script makes the blocking decision.
 
+### Output channel for markers
+
+`claude -p --output-format text` prints only the last assistant message. All `SDD-LOOP-*` markers of a call (`BASE`/`ISSUE`/`VERDICT` for verify, `DISPOSITION`/`REVISED` for revise) must therefore be in that last message, not in earlier intermediate messages. The `verify` and `revise` loop-mode texts require this, and the script validates stdout as one whole response. This was confirmed by the feasibility gate (Task 1).
+
 ### Loop mode in `revise`
 
 - Grammar: loop mode only when the arguments are exactly `--loop`. A pasted problem description that contains `--loop` among other text is manual mode.
