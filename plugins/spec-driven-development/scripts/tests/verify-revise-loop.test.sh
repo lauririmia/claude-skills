@@ -309,6 +309,12 @@ test_check_repo_state_refused() {
   echo B >> "$r/docs/plan.md"; git -C "$r" commit -qam B
   git -C "$r" merge conf >/dev/null 2>&1
   run_fn "$r" show_state; assert_refused "repo: unresolved merge conflict"
+  run_fn "$r/plugins" show_state; assert_refused "repo: conflict outside the invocation subdirectory"
+  r=$(mk_loop_repo)
+  git -C "$r" mv docs/plan.md docs/renamed.md
+  run_fn "$r" show_state
+  assert_eq "docs/plan.md
+docs/renamed.md" "$(printf '%s\n' "$C_OUT" | sed -n '2,$p')" "rename listed as two separate paths"
 }
 
 mk_submodule_repo() {

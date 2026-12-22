@@ -205,14 +205,14 @@ check_repo_state() {
     _vrl_err "current branch '$BRANCH' is the review base branch"
     return 2
   fi
-  if [ -n "$(git ls-files -u 2>/dev/null)" ]; then
+  if [ -n "$(git -C "$REPO_ROOT" ls-files -u 2>/dev/null)" ]; then
     _vrl_err "the index has unresolved merge conflicts"
     return 2
   fi
   DIRTY_FILE=$(mktemp "${TMPDIR:-/tmp}/sdd-loop-dirty.XXXXXX") \
     || { _vrl_err "cannot create a temp file"; return 2; }
-  git status --porcelain=v1 --untracked-files=all 2>/dev/null | cut -c4- > "$DIRTY_FILE"
-  cd "$REPO_ROOT" || { _vrl_err "cannot cd to '$REPO_ROOT'"; return 2; }
+  git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all --no-renames 2>/dev/null | cut -c4- > "$DIRTY_FILE"
+  cd "$REPO_ROOT" || { rm -f "$DIRTY_FILE"; _vrl_err "cannot cd to '$REPO_ROOT'"; return 2; }
   return 0
 }
 
