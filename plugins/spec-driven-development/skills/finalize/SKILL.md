@@ -5,7 +5,7 @@ description: Finalizes a development branch by committing all pending changes, c
 
 # SDD Finalize — Commit and Complete Development Branch
 
-Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit with the feature slug, then asks whether to push; only on yes does it add the monthly version tag `vYY.MM.xx` and push the branch and both tags together so CI can build with the right tag.
+Commits all pending changes on the current branch (or worktree), makes sure the repo root has an up-to-date README.md and CLAUDE.md (creating them if missing, and keeping each fact in only one of the two), then, if a root GLOSSARY.md exists, updates it through `grilling` and `domain-modeling`, and finally hands off to `superpowers:finishing-a-development-branch` for merge/PR options. On a local merge into main, tags the merge commit with the feature slug, then asks whether to push; only on yes does it add the monthly version tag `vYY.MM.xx` and push the branch and both tags together so CI can build with the right tag.
 
 ## Model & Thinking
 
@@ -53,7 +53,7 @@ The `commit-message` skill will:
 
 Wait for the commit to complete before proceeding. Report only the commit subject line back to the user.
 
-Note whether the changes committed here included anything other than documentation (`docs/`, README, CLAUDE.md). If they did — typically leftover code edits after `sdd:revise` — that code postdates the last test run; remember this as **untested code committed**, because Step 4's post-merge check depends on it.
+Note whether the changes committed here included anything other than documentation (`docs/`, README, CLAUDE.md). If they did — typically leftover code edits after `sdd:revise` — that code postdates the last test run; remember this as **untested code committed**, because Step 5's post-merge check depends on it.
 
 ### Step 3 — Create or update README.md / CLAUDE.md, without duplication
 
@@ -107,7 +107,28 @@ If nothing changed in 3a-3c, say so in one line ("README/CLAUDE.md sunt la zi ș
 
 Otherwise apply everything directly — do not propose edits and wait for approval first. Stage any newly created files (`git add`), then fold the changes into the commit from Step 2 with `git commit --amend --no-edit` if that commit hasn't been pushed anywhere yet (check with `git status -sb` or `git log @{u}..HEAD` — if the branch has no upstream, or HEAD is still ahead of it, amending is safe); if Step 2 made no commit, or the commit was already pushed, create a small separate commit ("docs: update README/CLAUDE.md for <branch>") rather than rewriting already-pushed history. Report what was done in one line per file per the Output and Context Rules above (e.g., "CLAUDE.md creat: structură, convenții, workflow-uri." / "README.md actualizat: secțiunea de structură mutată în CLAUDE.md.") — the user sees the result, not a pre-edit proposal.
 
-### Step 4 — Finish the branch
+### Step 4 — Update GLOSSARY.md (only if it exists)
+
+Check whether a glossary file exists at the repo root, matched **case-insensitively** for the same reason as in Step 3:
+
+```bash
+find . -maxdepth 1 -iname 'glossary.md'
+```
+
+If there is no such file, say so in one line ("GLOSSARY.md nu există — sar peste.") and go to Step 5. Do not create one: a project that has no glossary has not chosen to keep one, and this skill must not impose it.
+
+If it exists, update it by doing what `/grill-with-docs` does. That skill is user-invocable only (`disable-model-invocation`), so call its two building blocks directly with the Skill tool, in this order:
+
+1. `grilling` — runs the interview that settles which terms this branch introduced or changed.
+2. `domain-modeling` — challenges the terms against the existing glossary and writes the resolved ones into `GLOSSARY.md` as they are settled (and an ADR only when its three criteria are met).
+
+> Using `grilling` and `domain-modeling` to update GLOSSARY.md.
+
+Give them the branch context (the feature slug and the branch diff stat against the merge-base) so the interview covers only terms this work added or changed, not the whole glossary. It is interactive by design, so its questions to the user are part of this step; relay them in Romanian per the Language rules, and relay only the questions and the final outcome, not their internal reasoning.
+
+Then commit the result the same way as Step 3d: if `GLOSSARY.md` (or any file the skill touched, e.g. `docs/adr/`) changed, fold it into the Step 2 commit with `git commit --amend --no-edit` when that commit has not been pushed, otherwise create a small separate commit ("docs: update GLOSSARY.md for <branch>"). If nothing changed, say so in one line ("GLOSSARY.md este la zi.").
+
+### Step 5 — Finish the branch
 
 Tests were already run during `sdd:implement` and `sdd:verify` — do not ask the user whether to re-run them, and do not re-run them before the merge. The one exception is the post-merge check inside Option 1 (Merge Locally), which runs only when the merge result could differ from the code already tested. Invoke `superpowers:finishing-a-development-branch` to handle the remainder:
 
@@ -128,11 +149,11 @@ This skill will then:
 
 Follow that skill's instructions exactly from this point forward, but relay only decision points and outcomes to the user, per the Output and Context Rules above.
 
-### Step 5 — Tag the merge commit with the slug (local-merge outcome only)
+### Step 6 — Tag the merge commit with the slug (local-merge outcome only)
 
-If Step 4 resulted in anything other than a **local merge into the repo's main branch** (a PR, "keep as-is", or a discard), skip Steps 5 and 6 entirely — there is no new commit on the main branch yet to tag, or the branch is going away. A PR's eventual merge is out of this skill's control and out of scope here.
+If Step 5 resulted in anything other than a **local merge into the repo's main branch** (a PR, "keep as-is", or a discard), skip Steps 6 and 7 entirely — there is no new commit on the main branch yet to tag, or the branch is going away. A PR's eventual merge is out of this skill's control and out of scope here.
 
-If Step 4 did merge locally into the main branch, the feature branch is already merged and deleted by now. Resolve the merge commit sha (`git rev-parse HEAD` on the main branch right after the merge), then:
+If Step 5 did merge locally into the main branch, the feature branch is already merged and deleted by now. Resolve the merge commit sha (`git rev-parse HEAD` on the main branch right after the merge), then:
 
 1. **Determine the slug.** Two sources, in order of preference:
    - The current branch name, if it carries the slug directly (branches created by `superpowers:using-git-worktrees` or other skills in this plugin are typically named after the slug, e.g. `auth-forms` or `feature/auth-forms`) — branch names never carry a feature-id prefix, only the slug. Read the name of the feature branch from before the merge, since it no longer exists.
@@ -144,19 +165,19 @@ If Step 4 did merge locally into the main branch, the feature branch is already 
 
 3. **Create the tag** on the merge commit: `git tag <slug> <merge-commit-sha>`. A lightweight tag is enough — this marks a feature's landing point for reference, not a release, so it doesn't need the annotation metadata (tagger, date, message) an annotated tag carries.
 
-4. **Do not push yet.** Pushing is a shared-state operation, so it is only done after the user agrees in Step 6.
+4. **Do not push yet.** Pushing is a shared-state operation, so it is only done after the user agrees in Step 7.
 
 Report the outcome in one line ("Tag `<slug>` creat pe commit-ul de merge.") or the reason it was skipped, per the Output and Context Rules above.
 
-### Step 6 — Offer the push and add the monthly version tag (local-merge outcome only)
+### Step 7 — Offer the push and add the monthly version tag (local-merge outcome only)
 
-Same condition as Step 5: skip when Step 4 was not a local merge into the main branch. A PR or "keep as-is" leaves nothing new on main to publish.
+Same condition as Step 6: skip when Step 5 was not a local merge into the main branch. A PR or "keep as-is" leaves nothing new on main to publish.
 
 The merge and the slug tag exist only on this machine. GitHub Actions builds from what is on the remote, and a tag-triggered build needs the tag to arrive there together with the commit it points to — otherwise the build either never starts or runs without the right version. So recommend pushing, but ask first: a push publishes to a shared remote and can't be cleanly undone, so it needs the user's explicit yes even though the recommendation is strong.
 
 The monthly version tag `vYY.MM.xx` is **created only if the user agrees to the push**. It numbers the finalizes that were published in the current month, and is never left on the machine without a push.
 
-1. **Ask once, briefly,** with push as the recommended answer: *"Fac push la `<main-branch>` și la tag-ul `<slug>` pe `origin`, ca GitHub Actions să poată face build? Dacă da, adaug și tag-ul lunar `vYY.MM.xx`. (recomandat)"*. If the slug tag was skipped in Step 5, leave it out of the question and of the push command.
+1. **Ask once, briefly,** with push as the recommended answer: *"Fac push la `<main-branch>` și la tag-ul `<slug>` pe `origin`, ca GitHub Actions să poată face build? Dacă da, adaug și tag-ul lunar `vYY.MM.xx`. (recomandat)"*. If the slug tag was skipped in Step 6, leave it out of the question and of the push command.
 
 2. **On no:** do not push and do not create the monthly tag; the slug tag stays local. Do not ask again. Say in one line that the push is left for the user, with the command they can run later (`git push origin <main-branch> <slug>`).
 
@@ -164,7 +185,7 @@ The monthly version tag `vYY.MM.xx` is **created only if the user agrees to the 
    1. **Build the prefix from today's date** (`date +%y.%m`): `YY` = last two digits of the current year, `MM` = month with a leading zero. Example: 30 November 2026 → `v26.11.`. Only `xx` has no leading zero (`v26.11.1`, `v26.11.12`).
    2. **Find the highest `xx` already used this month, locally and on the remote.** Collect names from `git tag -l 'vYY.MM.*'` and from `git ls-remote --tags origin 'refs/tags/vYY.MM.*'` (strip `refs/tags/` and any `^{}` suffix). Local tags alone can miss numbers pushed from another clone, which would hand out a number twice; the remote check closes that gap. If `ls-remote` fails (no `origin`, offline), the push would fail as well: do not create the monthly tag on an unverified number — report the one-line cause and stop, leaving the push for the user.
    3. **Pick `xx`.** Keep only names matching exactly `^vYY\.MM\.[0-9]{1,2}$` (ignore anything else, e.g. `v26.11.beta`). `xx` = highest number found + 1, or 1 if none. Use the maximum rather than a count, so a deleted or skipped tag never causes an existing number to be reused.
-   4. **Create the tag** on the same merge commit as the slug tag: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as Step 5).
+   4. **Create the tag** on the same merge commit as the slug tag: `git tag vYY.MM.xx <merge-commit-sha>` (lightweight, same reasoning as Step 6).
 
 4. **Push the branch and exactly those tags in one command:** `git push origin <main-branch> <slug> vYY.MM.xx`. Name the tags explicitly instead of using `--tags`, so unrelated local tags (old experiments, tags from other work) do not get published by accident. One command, so the commit and its tags reach the remote together.
 
