@@ -1963,4 +1963,313 @@ test_e2e_feature_commands
 test_e2e_preflight_failure_no_run_line
 test_finalize_stop_record_failure
 
+# ---- Task 11: issue-log update and finalization order ---------------------------
+
+LOG_ORIG="# Issue 2 log
+
+## What's new in the app
+
+new stuff
+
+## What was built
+
+built text
+
+## Verification
+
+Not yet verified
+
+## Notes
+
+trailing text without newline"
+# il_mode <file>: octal permission bits.
+il_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+# il_split <file> <head-out> <tail-out>: bytes up to and including the "## Verification"
+# line, and bytes from the "## Notes" line on (cmp-able, trailing newline exact).
+il_split() {
+  local hn tn
+  hn=$(grep -n '^## Verification' "$1" | head -n 1 | cut -d: -f1)
+  tn=$(grep -n '^## Notes' "$1" | head -n 1 | cut -d: -f1)
+  head -n "$hn" "$1" > "$2"
+  tail -n +"$tn" "$1" > "$3"
+}
+# il_repo: a loop repo with an issue plan and its log (docs/01-x-1-ISSUE-2-LOG.md).
+il_repo() {
+  local r
+  r=$(mk_loop_repo)
+  printf '# Plan\n' > "$r/docs/01-x-3-PLAN-2.md"
+  printf '%s' "$LOG_ORIG" > "$r/docs/01-x-1-ISSUE-2-LOG.md"
+  printf '%s' "$r"
+}
+IL_VARS='PLAN_ABS="$REPO_ROOT/docs/01-x-3-PLAN-2.md"; FIN_REASON="r"; FIN_PHASE=verify; LOOP_REVISE_RAN=""; IT_BLK=/nonexistent; IT_P3=/nonexistent; LOOP_FIXED_FILE=/nonexistent; LOOP_DISMISSED_FILE=/nonexistent; T_RUNDIR="";'
+
+test_find_issue_log() {
+  local r
+  r=$(mk_loop_repo)
+  : > "$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/docs/01-x-5-ISSUE-2-LOG.md"; : > "$r/docs/01-x-12-ISSUE-2-LOG.md"
+  : > "$r/docs/01-x-9-ISSUE-3-LOG.md"; : > "$r/docs/01-x-y-9-ISSUE-2-LOG.md"; : > "$r/docs/02-x-9-ISSUE-2-LOG.md"
+  rrun "$r" 'find_issue_log "$REPO_ROOT/docs/01-x-3-PLAN-2.md"'
+  assert_eq 0 "$R2_RC" "find_issue_log: found"
+  assert_eq "$r/docs/01-x-12-ISSUE-2-LOG.md" "$R2_OUT" "find_issue_log: highest file-id, same slug and N only"
+  rrun "$r" 'find_issue_log "$REPO_ROOT/docs/01-x-3-PLAN.md"'
+  assert_eq 1 "$R2_RC" "find_issue_log: non-issue plan -> none"
+  assert_eq "" "$R2_OUT" "find_issue_log: non-issue plan prints nothing"
+  rrun "$r" 'find_issue_log "$REPO_ROOT/docs/01-x-3-PLAN-7.md"'
+  assert_eq 1 "$R2_RC" "find_issue_log: no log for N -> none"
+  : > "$r/docs/02-verify-revise-loop-1-ISSUE-1-LOG.md"
+  rrun "$r" 'find_issue_log "$REPO_ROOT/docs/02-verify-revise-loop-4-PLAN-1.md"'
+  assert_eq "$r/docs/02-verify-revise-loop-1-ISSUE-1-LOG.md" "$R2_OUT" "find_issue_log: dashed slug"
+}
+
+test_update_issue_log_preserves() {
+  local r log
+  r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"
+  cp "$log" "$r/orig"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 0 "$R2_RC" "update_issue_log: ok"
+  il_split "$r/orig" "$r/oh" "$r/ot"; il_split "$log" "$r/nh" "$r/nt"
+  assert_true "update_issue_log: bytes before the section kept" "$(cmp -s "$r/oh" "$r/nh"; echo $?)"
+  assert_true "update_issue_log: bytes after the section kept (no trailing newline)" "$(cmp -s "$r/ot" "$r/nt"; echo $?)"
+  assert_true "update_issue_log: status line written" "$(grep -qx 'Verified' "$log"; echo $?)"
+  assert_false "update_issue_log: old content gone" "$(grep -q 'Not yet verified' "$log"; echo $?)"
+  assert_eq 1 "$(grep -c '^## Verification' "$log")" "update_issue_log: one heading"
+  assert_eq "01-x-1-ISSUE-2-LOG.md 01-x-3-PLAN-2.md plan.md " "$(ls "$r/docs" | sort | tr '\n' ' ')" "update_issue_log: no temp file left"
+  # CRLF
+  printf '# L\r\n\r\n## What was built\r\n\r\nbuilt\r\n\r\n## Verification\r\n\r\nNot yet verified\r\n\r\n## Notes\r\n\r\nend\r\n' > "$log"
+  cp "$log" "$r/orig"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 0 "$R2_RC" "update_issue_log CRLF: ok"
+  il_split "$r/orig" "$r/oh" "$r/ot"; il_split "$log" "$r/nh" "$r/nt"
+  assert_true "update_issue_log CRLF: before kept" "$(cmp -s "$r/oh" "$r/nh"; echo $?)"
+  assert_true "update_issue_log CRLF: after kept" "$(cmp -s "$r/ot" "$r/nt"; echo $?)"
+  assert_true "update_issue_log CRLF: new lines use CRLF" "$(grep -q $'^Verified\r$' "$log"; echo $?)"
+  # permissions
+  printf '%s' "$LOG_ORIG" > "$log"; chmod 640 "$log"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 640 "$(il_mode "$log")" "update_issue_log: permissions preserved"
+}
+
+test_update_issue_log_heading_count() {
+  local r log
+  r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"
+  printf '# L\n\n## What was built\n\nx\n' > "$log"; cp "$log" "$r/orig"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 2 "$R2_RC" "update_issue_log: no heading -> 2"
+  assert_true "update_issue_log: no heading -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
+  printf '# L\n\n## Verification\n\na\n\n## Verification\n\nb\n' > "$log"; cp "$log" "$r/orig"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 2 "$R2_RC" "update_issue_log: two headings -> 2"
+  assert_true "update_issue_log: two headings -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
+  assert_eq "01-x-1-ISSUE-2-LOG.md 01-x-3-PLAN-2.md plan.md " "$(ls "$r/docs" | sort | tr '\n' ' ')" "update_issue_log: no temp file after failure"
+  # a rename failure leaves the log untouched and no temp file
+  printf '%s' "$LOG_ORIG" > "$log"; cp "$log" "$r/orig"
+  rrun "$r" "$IL_VARS"' FIN_CODE=0; mv() { return 1; }; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+  assert_eq 2 "$R2_RC" "update_issue_log: rename failure -> 2"
+  assert_true "update_issue_log: rename failure -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
+  assert_eq "01-x-1-ISSUE-2-LOG.md 01-x-3-PLAN-2.md plan.md " "$(ls "$r/docs" | sort | tr '\n' ' ')" "update_issue_log: no temp file after rename failure"
+}
+
+test_render_verification() {
+  local r
+  r=$(mk_loop_repo)
+  printf 'P1\tsrc/a.sh\ta bug\n' > "$r/blk"; printf 'P3\tsrc/b.sh\ta nit\n' > "$r/p3"
+  printf 'P1 src/a.sh a bug\n' > "$r/fixed"
+  printf 'P2 src/c.sh other: works as designed\n' > "$r/dism"
+  rrun "$r" 'IT_P3="$REPO_ROOT/p3"; IT_BLK="$REPO_ROOT/blk"; FIN_REASON=x; FIN_PHASE=verify; render_verification Verified'
+  assert_eq "Verified" "$(printf '%s\n' "$R2_OUT" | sed -n 1p)" "render: Verified first line"
+  assert_true "render: Verified lists the final P3 as non-blocking" "$(printf '%s\n' "$R2_OUT" | grep -q 'non-blocking.*a nit'; echo $?)"
+  assert_false "render: Verified without revise lists no FIXED" "$(printf '%s\n' "$R2_OUT" | grep -q 'FIXED'; echo $?)"
+  rrun "$r" 'IT_P3="$REPO_ROOT/p3"; LOOP_FIXED_FILE="$REPO_ROOT/fixed"; render_verification "Verified after fixes"'
+  assert_eq "Verified after fixes" "$(printf '%s\n' "$R2_OUT" | sed -n 1p)" "render: Verified after fixes first line"
+  assert_true "render: FIXED bullet" "$(printf '%s\n' "$R2_OUT" | grep -q 'FIXED.*a bug'; echo $?)"
+  assert_true "render: P3 bullet" "$(printf '%s\n' "$R2_OUT" | grep -q 'a nit'; echo $?)"
+  printf 'CMD-LINE\n' > "$r/tm"
+  rrun "$r" 'IT_BLK="$REPO_ROOT/blk"; IT_P3="$REPO_ROOT/p3"; LOOP_DISMISSED_FILE="$REPO_ROOT/dism"; FIN_REASON="max iterations"; FIN_PHASE=verify; UNVERIFIED_REVISE_K=2; render_verification "Discrepancies remain"'
+  assert_eq "Discrepancies remain" "$(printf '%s\n' "$R2_OUT" | sed -n 1p)" "render: Discrepancies first line"
+  assert_true "render: stop reason is the first bullet" "$(printf '%s\n' "$R2_OUT" | grep '^- ' | sed -n 1p | grep -q 'max iterations'; echo $?)"
+  assert_true "render: blocking issue" "$(printf '%s\n' "$R2_OUT" | grep -q 'src/a.sh.*a bug'; echo $?)"
+  assert_true "render: dismissed label" "$(printf '%s\n' "$R2_OUT" | grep -q 'dismissed by investigation, pending developer decision'; echo $?)"
+  assert_true "render: dismissed issue" "$(printf '%s\n' "$R2_OUT" | grep -q 'works as designed'; echo $?)"
+  assert_true "render: unverified note" "$(printf '%s\n' "$R2_OUT" | grep -qi 'unverified'; echo $?)"
+  # failed test gate: results file
+  mkdir -p "$r/run1"; printf '1 0 true\n2 1 false --flag\n3 0 echo ok\n' > "$r/run1/results"
+  rrun "$r" 'IT_BLK=/nonexistent; IT_P3=/nonexistent; FIN_REASON="tests failing after revise"; FIN_PHASE=tests; T_RUNDIR="$REPO_ROOT/run1"; render_verification "Discrepancies remain"'
+  assert_true "render: failed command listed" "$(printf '%s\n' "$R2_OUT" | grep -qF 'false --flag'; echo $?)"
+  assert_false "render: passing command not listed" "$(printf '%s\n' "$R2_OUT" | grep -qF 'echo ok'; echo $?)"
+  assert_true "render: run dir path" "$(printf '%s\n' "$R2_OUT" | grep -qF "$r/run1"; echo $?)"
+  # missing results file
+  rrun "$r" 'IT_BLK=/nonexistent; IT_P3=/nonexistent; FIN_REASON="x"; FIN_PHASE=tests; T_RUNDIR="$REPO_ROOT/nodir"; render_verification "Discrepancies remain"'
+  assert_true "render: missing results" "$(printf '%s\n' "$R2_OUT" | grep -qF "failed commands unavailable, see $r/nodir"; echo $?)"
+  # malformed line
+  printf '1 0 true\nbroken\n2 1 false\n' > "$r/run1/results"
+  rrun "$r" 'IT_BLK=/nonexistent; IT_P3=/nonexistent; FIN_REASON="x"; FIN_PHASE=tests; T_RUNDIR="$REPO_ROOT/run1"; render_verification "Discrepancies remain"'
+  assert_true "render: malformed line" "$(printf '%s\n' "$R2_OUT" | grep -qF "failed commands unavailable, see $r/run1"; echo $?)"
+  printf '1 xx true\n' > "$r/run1/results"
+  rrun "$r" 'IT_BLK=/nonexistent; IT_P3=/nonexistent; FIN_REASON="x"; FIN_PHASE=tests; T_RUNDIR="$REPO_ROOT/run1"; render_verification "Discrepancies remain"'
+  assert_true "render: non-numeric exit is malformed" "$(printf '%s\n' "$R2_OUT" | grep -qF "failed commands unavailable"; echo $?)"
+}
+
+# il_e2e_setup [log-text]: e2e_setup with an issue plan (docs/01-x-3-PLAN-2.md) and its log.
+il_e2e_setup() {
+  e2e_setup "${2:-}"
+  ( cd "$E_REPO" && git mv docs/01-x-3-PLAN.md docs/01-x-3-PLAN-2.md ) >/dev/null
+  printf '%s' "${1-$LOG_ORIG}" > "$E_REPO/docs/01-x-1-ISSUE-2-LOG.md"
+  ( cd "$E_REPO" && git add -A && git commit -q -m issue ) >/dev/null 2>&1
+  E_PLAN=docs/01-x-3-PLAN-2.md
+  E_REPORT_FILE="$E_REPO/01-x-3-PLAN-2-VERIFY.md"
+  E_LOGFILE="$E_REPO/docs/01-x-1-ISSUE-2-LOG.md"
+  E_BASE="main $(git -C "$E_REPO" rev-parse main)"
+  cp "$E_LOGFILE" "$E_FAKE/log.orig"
+}
+e2e_log_unchanged() { assert_true "$1" "$(cmp -s "$E_FAKE/log.orig" "$E_LOGFILE"; echo $?)"; }
+e2e_log_has() { assert_true "$1" "$(grep -qF -- "$2" "$E_LOGFILE"; echo $?)"; }
+
+test_e2e_issue_log_success() {
+  il_e2e_setup
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e log pass: exit 0"
+  assert_eq "$(printf '%s\n' "$E_OUT" | sed -n 2p)" "SDD-LOOP-EXIT: $(printf '%s\n' "$E_OUT" | sed -n 1p | cut -d' ' -f2) 0" "e2e log pass: EXIT line"
+  e2e_log_has "e2e log pass: Verified" "Verified"
+  assert_false "e2e log pass: no 'after fixes'" "$(grep -q 'after fixes' "$E_LOGFILE"; echo $?)"
+  assert_false "e2e log pass: not-yet-verified replaced" "$(grep -q 'Not yet verified' "$E_LOGFILE"; echo $?)"
+  e2e_has "e2e log pass: stop record says updated" "issue log: updated"
+  # with revise, P3 of the final verify only
+  il_e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug\nSDD-LOOP-ISSUE: 2 P3 src/old.sh an early nit')"
+  fake_hook 2 'echo fixed > fix.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED repaired\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P3 src/final.sh a final nit')"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e log revise: exit 0"
+  e2e_log_has "e2e log revise: status" "Verified after fixes"
+  e2e_log_has "e2e log revise: FIXED bullet" "a bug"
+  e2e_log_has "e2e log revise: final P3" "a final nit"
+  assert_false "e2e log revise: earlier P3 not listed" "$(grep -q 'an early nit' "$E_LOGFILE"; echo $?)"
+  e2e_has "e2e log revise: updated" "issue log: updated"
+}
+
+test_e2e_issue_log_discrepancies() {
+  il_e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  e2e_run --max 1
+  assert_eq 1 "$E_RC" "e2e log max: exit 1"
+  e2e_log_has "e2e log max: status" "Discrepancies remain"
+  e2e_log_has "e2e log max: reason" "max iterations"
+  e2e_log_has "e2e log max: blocking issue" "a bug"
+  e2e_has "e2e log max: updated" "issue log: updated"
+  il_e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 NOT_REAL works as designed\nSDD-LOOP-REVISED: 0 1 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e log dismissed: exit 1"
+  e2e_log_has "e2e log dismissed: label" "dismissed by investigation, pending developer decision"
+  e2e_log_has "e2e log dismissed: reason" "works as designed"
+  # failed test gate with a real results file
+  il_e2e_setup "$LOG_ORIG" '`true`, `false`'
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e log gate fail: exit 1"
+  e2e_log_has "e2e log gate fail: status" "Discrepancies remain"
+  e2e_log_has "e2e log gate fail: reason" "verify found no blocking issues but tests fail"
+  assert_true "e2e log gate fail: failed command listed" "$(grep -q '`false`\|false' "$E_LOGFILE"; echo $?)"
+  assert_true "e2e log gate fail: run dir" "$(grep -q 'run dir\|run-tests\|sdd' "$E_LOGFILE"; echo $?)"
+  assert_false "e2e log gate fail: no unavailable note" "$(grep -q 'unavailable' "$E_LOGFILE"; echo $?)"
+  # tests failing after revise: unverified note
+  il_e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`false\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e log after revise: exit 1"
+  e2e_log_has "e2e log after revise: reason" "tests failing after revise"
+  e2e_log_has "e2e log after revise: unverified note" "unverified"
+}
+
+test_e2e_issue_log_untouched_cases() {
+  # exit 2: untouched
+  il_e2e_setup
+  fake_out 1 'SDD-LOOP-VERDICT: ERROR boom\n'
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e log error: exit 2"
+  e2e_log_unchanged "e2e log error: log untouched"
+  e2e_has "e2e log error: unchanged" "issue log: unchanged"
+  # non-issue plan
+  e2e_setup
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e non-issue plan: exit 0"
+  e2e_has "e2e non-issue plan: unchanged" "issue log: unchanged"
+  # issue plan without a log: never created
+  il_e2e_setup
+  ( cd "$E_REPO" && git rm -q docs/01-x-1-ISSUE-2-LOG.md && git commit -q -m nolog ) >/dev/null 2>&1
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e missing log: exit 0"
+  assert_true "e2e missing log: not created" "$([ ! -e "$E_LOGFILE" ]; echo $?)"
+  e2e_has "e2e missing log: unchanged" "issue log: unchanged"
+  # no heading / two headings -> exit 2 phase issue-log, log untouched, EXIT printed
+  il_e2e_setup '# L
+
+## What was built
+
+x
+'
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e no heading: exit 2"
+  assert_eq "SDD-LOOP-EXIT: $(printf '%s\n' "$E_OUT" | sed -n 1p | cut -d' ' -f2) 2" "$(printf '%s\n' "$E_OUT" | tail -n 1)" "e2e no heading: EXIT 2"
+  e2e_log_unchanged "e2e no heading: log untouched"
+  e2e_has "e2e no heading: phase" "issue-log"
+  e2e_has "e2e no heading: status" "issue log: failed"
+  il_e2e_setup '## Verification
+
+a
+
+## Verification
+
+b
+'
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e two headings: exit 2"
+  e2e_log_unchanged "e2e two headings: log untouched"
+}
+
+# The stop record fails after the commit point: exit 2, EXIT line still printed,
+# the log stays updated (the documented case).
+test_finalize_record_failure_after_commit() {
+  local r log
+  r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/dirty.lst"
+  rrun "$r" "$HDR $IL_VARS"' ensure_report_ignored; report_run_header; cp "$REPORT_PATH" n.tmp; mv n.tmp "$REPORT_PATH"; finalize 0 "done" tests'
+  assert_eq 2 "$R2_RC" "finalize: record failure after commit -> exit 2"
+  assert_eq "SDD-LOOP-EXIT: r1 2" "$R2_OUT" "finalize: record failure after commit -> EXIT 2"
+  assert_true "finalize: log already updated" "$(grep -qx 'Verified' "$log"; echo $?)"
+}
+
+# A signal (the TERM trap calls finalize) after the commit point leaves the log updated and is recorded as interrupted.
+test_finalize_interrupt_after_commit() {
+  local r log
+  r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/dirty.lst"
+  rrun "$r" "$HDR $IL_VARS"' ensure_report_ignored; report_run_header; RUN_ID=r1; install_traps
+    eval "_orig_$(declare -f update_issue_log)"
+    update_issue_log() { _orig_update_issue_log "$@"; local rc=$?; finalize 143 "terminated (TERM)" tests; return $rc; }
+    finalize 0 "done" tests'
+  assert_eq 143 "$R2_RC" "finalize: interrupt after commit -> 143"
+  assert_eq "SDD-LOOP-EXIT: r1 143" "$R2_OUT" "finalize: interrupt after commit -> EXIT 143"
+  assert_true "finalize: interrupt after commit: log updated" "$(grep -qx 'Verified' "$log"; echo $?)"
+  assert_true "finalize: interrupt after commit: recorded as interrupted" "$(grep -q 'Stop: .*terminated\|Stop: .*interrupted' "$r/$RNAME"; echo $?)"
+  assert_true "finalize: interrupt after commit: log updated noted" "$(grep -q 'issue log: updated' "$r/$RNAME"; echo $?)"
+}
+
+test_find_issue_log
+test_update_issue_log_preserves
+test_update_issue_log_heading_count
+test_render_verification
+test_e2e_issue_log_success
+test_e2e_issue_log_discrepancies
+test_e2e_issue_log_untouched_cases
+test_finalize_record_failure_after_commit
+test_finalize_interrupt_after_commit
+
 test_summary

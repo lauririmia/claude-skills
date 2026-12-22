@@ -489,7 +489,8 @@ report_stop() {
 ### Stop: $(md_inline "$reason")
 
 - Phase: $(md_inline "$phase")
-- Exit code: $code"
+- Exit code: $code
+- issue log: ${ISSUE_LOG_STATUS:-unchanged}"
   [ -z "$child_rc" ] || text="$text
 - Failed child exit status: $child_rc"
   if [ -n "${UNVERIFIED_REVISE_K:-}" ]; then
@@ -525,26 +526,257 @@ record_stop() {
   report_stop "$2" "$3" "$1" "${4:-}" "${5:-}"
 }
 
+# ---- Issue log ---------------------------------------------------------------
+
+# _vrl_mode <file>: octal permission bits (GNU stat first, then BSD).
+_vrl_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+
+# find_issue_log <plan>: for docs/<feature-id>-<slug>-<file-id>-PLAN-<N>.md prints the
+# path of docs/<feature-id>-<slug>-*-ISSUE-<N>-LOG.md with the highest file-id
+# (verify's Algorithm B). Status 1 (nothing printed) for other plans or no log.
+find_issue_log() {
+  local plan="${1:-}" dir base stem n pre fid f mid id best="" bestid=-1
+  dir=$(dirname "$plan"); base=$(basename "$plan")
+  case "$base" in *-PLAN-[0-9]*.md) ;; *) return 1 ;; esac
+  stem=${base%.md}
+  n=${stem##*-PLAN-}
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  pre=${stem%-PLAN-*}
+  fid=${pre##*-}
+  case "$fid" in ''|*[!0-9]*) return 1 ;; esac
+  pre=${pre%-*}
+  [ -n "$pre" ] || return 1
+  for f in "$dir/$pre"-*-ISSUE-"$n"-LOG.md; do
+    [ -f "$f" ] || continue
+    mid=${f##*/}; mid=${mid#"$pre"-}; mid=${mid%-ISSUE-"$n"-LOG.md}
+    case "$mid" in ''|*[!0-9]*) continue ;; esac
+    id=$((10#$mid))
+    if [ "$id" -gt "$bestid" ]; then bestid=$id; best=$f; fi
+  done
+  [ -n "$best" ] || return 1
+  printf '%s\n' "$best"
+}
+
+# _vrl_failed_commands <run-dir>: prints one "exit<TAB>cmd" line per failed command of
+# <run-dir>/results (lines "<id> <exit> <cmd>"). Status 1 if the file is missing, a
+# line is malformed, or no failure is found.
+_vrl_failed_commands() {
+  local f="${1:-}/results" line id ex cmd any=""
+  [ -n "${1:-}" ] && [ -f "$f" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    IFS=' ' read -r id ex cmd <<EOF_F
+$line
+EOF_F
+    case "$ex" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$id" ] && [ -n "$cmd" ] || return 1
+    if [ "$((10#$ex))" -ne 0 ]; then
+      any=1
+      printf '%s\t%s\n' "$ex" "$cmd"
+    fi
+  done < "$f"
+  [ -n "$any" ]
+}
+
+# _vrl_count_headings <file>: number of exact "## Verification" lines (LF or CRLF).
+_vrl_count_headings() {
+  local line n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in '## Verification'|'## Verification'$'\r') n=$((n + 1)) ;; esac
+  done < "$1"
+  printf '%s' "$n"
+}
+
+# render_verification <outcome>: the new content of the "## Verification" section, one
+# line per output line, the status line first. <outcome> is "Verified", "Verified after
+# fixes" or "Discrepancies remain". Reads IT_BLK, IT_P3 (final verify), LOOP_FIXED_FILE,
+# LOOP_DISMISSED_FILE, FIN_REASON, FIN_PHASE, T_RUNDIR, UNVERIFIED_*.
+render_verification() {
+  local outcome="${1:-}" line t k title ex cmd rd failed
+  printf '%s\n' "$outcome"
+  case "$outcome" in
+    Verified|"Verified after fixes")
+      if [ -f "${LOOP_FIXED_FILE:-}" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+          [ -n "$line" ] || continue
+          printf -- '- FIXED: %s\n' "$(md_inline "$line")"
+        done < "$LOOP_FIXED_FILE"
+      fi
+      if [ -f "${IT_P3:-}" ]; then
+        while IFS=$'\t' read -r t k title || [ -n "$t" ]; do
+          [ -n "$t$k$title" ] || continue
+          printf -- '- non-blocking (final verify): %s %s %s\n' "$(md_inline "$t")" "$(md_inline "$k")" "$(md_inline "$title")"
+        done < "$IT_P3"
+      fi
+      ;;
+    *)
+      printf -- '- Stop reason: %s\n' "$(md_inline "${FIN_REASON:-}")"
+      if [ -f "${IT_BLK:-}" ]; then
+        while IFS=$'\t' read -r t k title || [ -n "$t" ]; do
+          [ -n "$t$k$title" ] || continue
+          printf -- '- Blocking issue (last verify): %s %s %s\n' "$(md_inline "$t")" "$(md_inline "$k")" "$(md_inline "$title")"
+        done < "$IT_BLK"
+      fi
+      if [ -f "${LOOP_DISMISSED_FILE:-}" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+          [ -n "$line" ] || continue
+          printf -- '- dismissed by investigation, pending developer decision: %s\n' "$(md_inline "$line")"
+        done < "$LOOP_DISMISSED_FILE"
+      fi
+      if [ "${FIN_PHASE:-}" = tests ]; then
+        rd=$(printf '%s' "${T_RUNDIR:-unknown}" | LC_ALL=C tr -d '\000-\037\177')
+        if failed=$(_vrl_failed_commands "${T_RUNDIR:-}"); then
+          printf -- '- Outstanding blocker: the test gate failed (run dir: %s)\n' "$rd"
+          while IFS=$'\t' read -r ex cmd; do
+            printf -- '- Failed test command (exit %s): %s\n' "$ex" "$(md_inline "$cmd")"
+          done <<EOF_R
+$failed
+EOF_R
+        else
+          printf -- '- Outstanding blocker: the test gate failed; failed commands unavailable, see %s\n' "$rd"
+        fi
+      fi
+      if [ -n "${UNVERIFIED_REVISE_K:-}" ]; then
+        printf -- '- Note: changes since revise %s started are unverified (no later verify judged them).\n' "$UNVERIFIED_REVISE_K"
+        if [ -f "${UNVERIFIED_CHANGED_FILE:-}" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            printf -- '- Unverified changed path: %s\n' "$(md_inline "$line")"
+          done < "$UNVERIFIED_CHANGED_FILE"
+        fi
+      fi
+      ;;
+  esac
+}
+
+# update_issue_log <log>: replaces the content of the single "## Verification" section
+# from the outcome in FIN_CODE (+ LOOP_REVISE_RAN). Everything else is kept byte for
+# byte. The new file is written next to the original, given its permissions and moved
+# over it with mv. Any failure leaves the log untouched: status 2 (phase issue-log).
+update_issue_log() {
+  local log="${1:-}" dir base tmp mode outcome count line hasnl state eol nl body bl pend
+  if [ ! -f "$log" ] || [ ! -r "$log" ]; then
+    _vrl_err "cannot read the issue log '$log'"; return 2
+  fi
+  count=$(_vrl_count_headings "$log")
+  if [ "$count" != 1 ]; then
+    _vrl_err "the issue log '$log' must contain exactly one '## Verification' heading (found $count)"
+    return 2
+  fi
+  case "${FIN_CODE:-}" in
+    0) if [ -n "${LOOP_REVISE_RAN:-}" ]; then outcome="Verified after fixes"; else outcome="Verified"; fi ;;
+    1) outcome="Discrepancies remain" ;;
+    *) _vrl_err "no issue-log outcome for exit code '${FIN_CODE:-}'"; return 2 ;;
+  esac
+  dir=$(dirname "$log"); base=$(basename "$log")
+  tmp=$(mktemp "$dir/.$base.XXXXXX" 2>/dev/null) \
+    || { _vrl_err "cannot create a temporary file next to '$log'"; return 2; }
+  body=$(render_verification "$outcome")
+  state=before; eol=""; pend=""
+  {
+    while :; do
+      if IFS= read -r line; then hasnl=1
+      else
+        [ -n "$line" ] || break
+        hasnl=0
+      fi
+      nl=$'\n'; [ "$hasnl" = 1 ] || nl=""
+      case "$state" in
+        before)
+          case "$line" in
+            '## Verification'|'## Verification'$'\r')
+              eol=$'\n'; [ "$line" = '## Verification' ] || eol=$'\r\n'
+              printf '## Verification%s%s' "$eol" "$eol"
+              printf '%s\n' "$body" | while IFS= read -r bl; do printf '%s%s' "$bl" "$eol"; done
+              state=in ;;
+            *) printf '%s%s' "$line" "$nl" ;;
+          esac ;;
+        in)
+          case "$line" in
+            '## '*)
+              if [ -n "$pend" ]; then printf '%s' "$pend"; else printf '%s' "$eol"; fi
+              printf '%s%s' "$line" "$nl"
+              state=after ;;
+            ''|$'\r') pend="$pend$line$nl" ;;
+            *) pend="" ;;
+          esac ;;
+        *) printf '%s%s' "$line" "$nl" ;;
+      esac
+    done < "$log"
+    [ "$state" != in ] || printf '%s' "$pend"
+  } > "$tmp" 2>/dev/null
+  if [ ! -s "$tmp" ] || [ "$(_vrl_count_headings "$tmp")" != 1 ]; then
+    rm -f "$tmp"
+    _vrl_err "cannot build the updated issue log for '$log'"; return 2
+  fi
+  mode=$(_vrl_mode "$log")
+  if [ -z "$mode" ] || ! chmod "$mode" "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    _vrl_err "cannot copy the permissions of '$log'"; return 2
+  fi
+  if ! mv -f "$tmp" "$log" 2>/dev/null; then
+    rm -f "$tmp"
+    _vrl_err "cannot replace the issue log '$log'"; return 2
+  fi
+  return 0
+}
+
+# finalize_issue_log: finalize's step 2. Only exit 0/1 of an issue-derived plan with an
+# existing log updates it (the rename is the commit point). A failure changes the
+# outcome in FIN_CODE/FIN_REASON/FIN_PHASE to exit 2, phase issue-log. Sets
+# ISSUE_LOG_STATUS (updated|unchanged|failed).
+finalize_issue_log() {
+  local log
+  ISSUE_LOG_STATUS=unchanged
+  case "${FIN_CODE:-}" in 0|1) ;; *) return 0 ;; esac
+  [ -z "${FIN_PENDING:-}" ] || return 0
+  [ -n "${PLAN_ABS:-}" ] || return 0
+  log=$(find_issue_log "$PLAN_ABS") || return 0
+  if update_issue_log "$log"; then
+    ISSUE_LOG_STATUS=updated
+    return 0
+  fi
+  ISSUE_LOG_STATUS=failed
+  FIN_CODE=2
+  FIN_REASON="cannot update the issue log"
+  FIN_PHASE=issue-log
+  FIN_CHILD_CLEAR=1
+  return 1
+}
+
 # finalize <code> <reason> <phase> [child_rc] [stderr_file]: the only stop routine.
-# Order is fixed by the spec: issue log (Task 11 hook) -> stop record (Task 5
-# routine) -> release lock and temp dir -> exactly one SDD-LOOP-EXIT line -> exit.
-# Re-entry (e.g. a signal while finalizing) returns without doing anything.
+# Order is fixed by the spec: (1) provisional outcome (the arguments), (2) issue log
+# update (the commit point; a failure makes the outcome exit 2, phase issue-log),
+# (3) stop record with the definitive outcome, (4) release lock and temp dir, then
+# exactly one SDD-LOOP-EXIT line and exit. Re-entry (e.g. a signal while finalizing)
+# only notes an interruption, which replaces the outcome before the stop record.
 finalize() {
   local code="${1:-2}" reason="${2:-}" phase="${3:-}" child_rc="${4:-}" stderr_file="${5:-}"
   if [ -n "${SDD_LOOP_FINALIZING:-}" ]; then
+    case "$code" in 130|143) FIN_PENDING="$code|$reason|$phase" ;; esac
     return 0
   fi
   SDD_LOOP_FINALIZING=1
+  FIN_CODE=$code; FIN_REASON=$reason; FIN_PHASE=$phase; FIN_CHILD_CLEAR=""; FIN_PENDING=""
+  ISSUE_LOG_STATUS=unchanged
   if declare -F finalize_issue_log >/dev/null 2>&1; then
-    finalize_issue_log "$code" "$reason" "$phase" || true
+    finalize_issue_log || true
   fi
+  if [ -n "$FIN_PENDING" ]; then
+    FIN_CODE=${FIN_PENDING%%|*}
+    FIN_PENDING=${FIN_PENDING#*|}
+    FIN_REASON=${FIN_PENDING%|*}
+    FIN_PHASE=${FIN_PENDING##*|}
+    FIN_CHILD_CLEAR=1
+  fi
+  if [ -n "$FIN_CHILD_CLEAR" ]; then child_rc=""; stderr_file=""; fi
   # A failed stop-record write makes the run an error (spec: exit 2).
   if declare -F record_stop >/dev/null 2>&1; then
-    record_stop "$code" "$reason" "$phase" "$child_rc" "$stderr_file" || code=2
+    record_stop "$FIN_CODE" "$FIN_REASON" "$FIN_PHASE" "$child_rc" "$stderr_file" || FIN_CODE=2
   fi
   cleanup_resources
-  printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$code"
-  exit "$code"
+  printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$FIN_CODE"
+  exit "$FIN_CODE"
 }
 
 # _vrl_on_exit: EXIT trap. A normal stop already went through finalize; anything
@@ -1539,6 +1771,20 @@ _iter_final_gate() {
   _iter_stop 0 "no blocking issues and the tests pass" tests
 }
 
+# _iter_fixed <issues> <dispositions> <out>: appends one "TYPE KEY title" line per FIXED
+# issue (the issue-log "FIXED" bullets).
+_iter_fixed() {
+  local n kind reason it t k title
+  while read -r n kind reason; do
+    [ "$kind" = FIXED ] || continue
+    it=$(awk -v n="$n" '$1 == n' "$1" | head -n 1)
+    read -r _ t k title <<EOF_X
+$it
+EOF_X
+    printf '%s %s %s\n' "$t" "$k" "$title" >> "$3"
+  done < "$2"
+}
+
 # _iter_dismissed <issues> <dispositions> <out>: one line per NOT_REAL issue,
 # "TYPE KEY title: reason".
 _iter_dismissed() {
@@ -1562,6 +1808,8 @@ iteration() {
   IT_SESSION=""; IT_RAW="n/a"; IT_DECISION="n/a"
   IT_BLK="$d/iter.$k.blocking.tsv"; IT_P3="$d/iter.$k.p3.tsv"
   IT_REVISE="n/a"; IT_CHANGED="$d/iter.$k.changed"; IT_TEST="n/a"
+  LOOP_FIXED_FILE="$d/fixed.lst"
+  [ -e "$LOOP_FIXED_FILE" ] || : > "$LOOP_FIXED_FILE"
   : > "$IT_BLK"; : > "$IT_P3"; : > "$IT_CHANGED"
   errf="$d/iter.$k.validate.err"
   # 1. Verify.
@@ -1653,6 +1901,8 @@ iteration() {
     _iter_stop 2 "$(_vrl_reason_from "$errf" "protocol error in the revise response")" revise
   fi
   IT_REVISE="fixed $R_FIXED / not real $R_NOT_REAL / total $R_TOTAL"
+  LOOP_REVISE_RAN=1
+  _iter_fixed "$issues" "$R_DISP_FILE" "$LOOP_FIXED_FILE" || _iter_stop 2 "cannot record the fixed issues" revise
   [ -f "$post" ] || _iter_stop 2 "cannot fingerprint the repository after revise" fingerprint
   # 7. Outcomes.
   if [ "$R_FIXED" = 0 ]; then
@@ -1661,6 +1911,7 @@ iteration() {
     _iter_report
     _iter_dismissed "$issues" "$R_DISP_FILE" "$d/iter.$k.dismissed" \
       || _iter_stop 2 "cannot list the dismissed issues" revise
+    LOOP_DISMISSED_FILE="$d/iter.$k.dismissed"
     report_write "- Issues dismissed by investigation, pending developer decision:
 $(_report_list "$d/iter.$k.dismissed")"
     _iter_stop 1 "no confirmed defects" revise
