@@ -79,7 +79,7 @@ Report only issues with confidence ≥ 80, as per the agent's standard threshold
 `codex:review` is a slash command with `disable-model-invocation: true` and cannot be invoked via the `Skill` tool — instead, run the `codex` binary directly through the Bash tool, non-interactively, with the whole output redirected to a file:
 
 ```bash
-codex review --base <base> > "<out-file>" 2>&1; echo "exit=$?"
+codex review --base <base> < /dev/null > "<out-file>" 2>&1; echo "exit=$?"
 ```
 
 Use the `<base>` branch from Step 1b. For `<out-file>` use `codex.txt` inside the session scratchpad directory given in the environment context (fall back to `mktemp` if there is none). Pass **no prompt**: `codex review` rejects a prompt combined with `--base`, `--uncommitted` or `--commit` (it exits immediately with a usage error), so adding review instructions here would make the whole step fail. The default review already targets correctness and code quality. `--base` reviews everything the branch changed relative to the base (commits and tracked uncommitted edits); this is why Step 1b registers untracked files first.
