@@ -56,6 +56,11 @@ test_revise_rereads_test_commands() {
   assert_true "revise re-reads ## Test Commands before Step 3" $?
 }
 
+test_implement_fix_stall_asks_user() {
+  grep -n "fix subagent.*never taken over inline" "$IMPLEMENT" > /dev/null
+  assert_true "implement: second-stalled fix subagent is never taken over inline" $?
+}
+
 test_plan_override_9() {
   local block
   # OVERRIDE 9 runs from its heading line up to the "Follow every other"
@@ -75,5 +80,6 @@ test_loop_skill "$IMPLEMENT" "implement/SKILL.md"
 test_loop_skill "$REVISE" "revise/SKILL.md"
 test_revise_rereads_test_commands
 test_plan_override_9
+test_implement_fix_stall_asks_user
 
 test_summary

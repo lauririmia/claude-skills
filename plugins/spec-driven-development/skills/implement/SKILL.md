@@ -59,7 +59,7 @@ There is no tool that blocks until a subagent finishes: subagents run in the bac
    2. Make the working tree clean before relaunching, so the fresh subagent starts from a known state and doesn't build on half-written edits. If `git status` shows uncommitted changes, set them aside with `git stash push -u -m "stalled subagent: <task>"` — nothing is lost, and the user can recover it. Never discard changes with `reset` or `checkout`.
    3. Tell the user in one line that the subagent stalled, was restarted, and whether anything was stashed.
    4. Re-dispatch the same task (same prompt, same plan path) via the `Agent` tool as a fresh subagent, appending a short note listing which tasks are already committed (from `git log`) so it resumes after them instead of redoing them. Return to step 1 for the new subagent.
-4. **Second time the same task's subagent is stuck:** stop it with `TaskStop` (and clean the tree as above) and stop delegating that task to a subagent entirely. Tell the user in one line that delegation failed twice and execution is moving inline. Take over the task yourself, running it directly in the main thread instead of a subagent — this sacrifices the clean-context benefit of subagents, but running it inline is what lets you observe the exact commands and output as they happen, which is what's needed to debug why it kept stalling. Continue the skill's process from there once the inline run finishes.
+4. **Second time the same task's subagent is stuck:** stop it with `TaskStop` (and clean the tree as above). A fix subagent is never taken over inline: it must read raw test output, which the main thread never does — so stop the fix loop, tell the user in one line that the fix subagent stalled twice, and ask how to proceed. For the implementation subagent, stop delegating that task to a subagent entirely. Tell the user in one line that delegation failed twice and execution is moving inline. Take over the task yourself, running it directly in the main thread instead of a subagent — this sacrifices the clean-context benefit of subagents, but running it inline is what lets you observe the exact commands and output as they happen, which is what's needed to debug why it kept stalling. Continue the skill's process from there once the inline run finishes.
 
 The signals in step 2 only exist if subagents leave them behind, which is why the dispatch prompts below require a commit after every task.
 
@@ -223,7 +223,7 @@ Each round:
    - Report a 1-2 line summary of the fix (no diff dump), then zero or more lines `RERUN: <command>` — each one single-line shell command, runnable on its own from the repo root, that re-runs exactly the tests you fixed.
    ```
 
-   Replace `<PLAN_PATH>` with the plan's absolute path, `<RUN_DIR>` with the path from the runner's `RUN:` line (pass the path, never the test output), and `<FEATURE_TESTS>` with the commands resolved in Step 1. Apply the **Subagent Timeout & Escalation** rules to this dispatch. Its `RERUN:` lines become the next round's `extra:` lines; if it gives none, tell the user in one line that targeted re-verification of this fix relies on Feature tests and Full suite. Then start the next round at step 1.
+   Replace `<PLAN_PATH>` with the plan's absolute path, `<RUN_DIR>` with the path from the runner's `RUN:` line (pass the path, never the test output), and `<FEATURE_TESTS>` with the commands resolved in Step 1. Apply the **Subagent Timeout & Escalation** rules to this dispatch (on a second stall, ask the user — no inline takeover). Its `RERUN:` lines become the next round's `extra:` lines; if it gives none, tell the user in one line that targeted re-verification of this fix relies on Feature tests and Full suite. Then start the next round at step 1.
 6. **Loop limit.** At most 3 consecutive FAIL rounds per invocation of this skill. After the third, dispatch no further fix: tell the user and ask how to proceed.
 
 Show the user only the current round's result between iterations, not a running log of every prior round.
@@ -271,8 +271,8 @@ If the plan is a plain `docs/<feature-id>-<idea-slug>-<file-id>-PLAN.md` (SPEC- 
 
 ## Hard Rules
 
-- Do NOT run implementation inline — always dispatch to subagents via the Agent tool, except for the second-stall inline takeover defined in **Subagent Timeout & Escalation**.
-- Run the test commands only through `run-tests.sh` (Step 4), and never read raw test output inline.
+- Do NOT run implementation inline — always dispatch to subagents via the Agent tool, except for the second-stall inline takeover of the implementation subagent defined in **Subagent Timeout & Escalation**. A fix subagent is never taken over inline.
+- Run the test commands only through `run-tests.sh` (Step 4), and never read raw test output inline — no exceptions.
 - Do NOT modify tests to make them pass — fix the implementation instead.
 - The full suite (Phase B) is run only by `run-tests.sh` in Step 4 — never by the implementation or fix subagents, which run only Feature tests.
 - Do NOT offer to merge, create a PR, or clean up branches/worktrees — that belongs in `/verify`, after the implementation has been validated.
