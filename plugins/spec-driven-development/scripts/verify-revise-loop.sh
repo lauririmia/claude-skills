@@ -1139,7 +1139,7 @@ _vrl_manifest_body() {
     }
     END { close(raw); close(gl) }
   ' || { _vrl_err "cannot encode the index"; return 2; }
-  git status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none > "$stf" 2>/dev/null \
+  git status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$stf" 2>/dev/null \
     || { _vrl_err "git status failed"; return 2; }
   while IFS= read -r -d '' rec; do
     xy=${rec:0:2}

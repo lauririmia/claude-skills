@@ -1198,6 +1198,14 @@ test_manifest_transition() {
   assert_eq 1 "$TR_RC" "transition: symlink replaced by file after -N rejected"
   transition_case "echo n > new.txt" "git add -N new.txt; rm new.txt; ln -s a.txt new.txt"
   assert_eq 1 "$TR_RC" "transition: file replaced by symlink after -N rejected"
+  # a tracked file moved without staging, then registered by verify's git add -N, is
+  # not a content change (status must not collapse the pair into one rename entry)
+  transition_case "mv a.txt moved.txt" "git add -N moved.txt"
+  assert_eq 0 "$TR_RC" "transition: unstaged move then -N accepted"
+  transition_case "git config status.renames true; mv a.txt moved.txt" "git add -N moved.txt"
+  assert_eq 0 "$TR_RC" "transition: unstaged move then -N accepted (status.renames=true)"
+  transition_case "git config status.renames true; mv a.txt moved.txt" "git add -N moved.txt; echo x >> moved.txt"
+  assert_eq 1 "$TR_RC" "transition: content change after moved -N rejected"
 }
 # extract_test_commands resets its outputs at entry; the gate's runner reads /dev/null.
 test_extract_resets_outputs() {
