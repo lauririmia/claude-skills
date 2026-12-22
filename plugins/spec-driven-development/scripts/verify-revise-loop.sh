@@ -15,6 +15,9 @@ SDD_LOOP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SDD_LOOP_DEFAULT_MAX=10
 SDD_LOOP_DEFAULT_TIMEOUT=30
 SDD_LOOP_DEFAULT_TEST_TIMEOUT=60
+# Run-owned resources cleaned by cleanup_resources: never inherit them from the environment.
+ISSUE_LOG_TMP=""
+TMP_DIR=""
 
 usage() {
   cat <<'USAGE'
@@ -2026,6 +2029,8 @@ main() {
       return 0
       ;;
   esac
+  ISSUE_LOG_TMP=""
+  TMP_DIR=""
   SDD_LOOP_PHASE=preflight
   parse_args "$@" || return 2
   validate_plan_path "$PLAN_ARG" || return 2

@@ -2551,4 +2551,31 @@ test_signal_before_run_line
 test_emit_run_clears_pre_run
 test_cancel_child_start_window
 
+# Cleanup removes only resources this run allocated: ISSUE_LOG_TMP / TMP_DIR
+# inherited from the caller's environment must survive.
+test_cleanup_ignores_inherited_env() {
+  local keep_f keep_d
+  keep_f="$TEST_ROOT/inherited-issue-log"; keep_d="$TEST_ROOT/inherited-tmpdir"
+  mkdir -p "$keep_d"; : > "$keep_d/precious"; printf 'x\n' > "$keep_f"
+  export ISSUE_LOG_TMP="$keep_f" TMP_DIR="$keep_d"
+  # (a) normal run
+  e2e_setup
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "inherited env, normal run: exit 0"
+  assert_true "inherited env, normal run: ISSUE_LOG_TMP file survives" "$([ -f "$keep_f" ]; echo $?)"
+  assert_true "inherited env, normal run: TMP_DIR contents survive" "$([ -f "$keep_d/precious" ]; echo $?)"
+  # (b) early abort after traps are installed: setup_tmp fails (bad TMPDIR) -> cleanup_resources
+  e2e_setup
+  fake_out 1 "$(v_pass)"
+  E_OUT=$(cd "$E_REPO" && PATH="$E_BIN:$PATH" SDD_LOOP_FAKE_DIR="$E_FAKE" CLAUDECODE=1 \
+    TMPDIR="$TEST_ROOT/no-such-dir" bash "$SCRIPT" "$E_PLAN" 2>/dev/null)
+  E_RC=$?
+  assert_eq 2 "$E_RC" "inherited env, early abort: exit 2"
+  assert_true "inherited env, early abort: ISSUE_LOG_TMP file survives" "$([ -f "$keep_f" ]; echo $?)"
+  assert_true "inherited env, early abort: TMP_DIR contents survive" "$([ -f "$keep_d/precious" ]; echo $?)"
+  unset ISSUE_LOG_TMP TMP_DIR
+}
+test_cleanup_ignores_inherited_env
+
 test_summary
