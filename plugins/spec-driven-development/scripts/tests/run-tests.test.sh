@@ -8,10 +8,19 @@ RUNNER="$TESTS_DIR/../run-tests.sh"
 . "$TESTS_DIR/test_helpers.sh"
 trap cleanup_test_root EXIT
 
+# Asserts that R_OUT has exactly one unprefixed VERDICT: line.
+assert_one_verdict() {
+  assert_eq 1 "$(printf '%s\n' "$R_OUT" | grep -c '^VERDICT:')" \
+    "${1:-scenario}: exactly one VERDICT: line"
+}
+
 # Every ERROR: line seen on stdout, checked for the 200-byte limit at the end.
 ALL_ERR_LINES=""
-collect_errors() {
+# Called after every runner invocation: checks the single verdict and
+# collects ERROR: lines.
+check_run_output() {
   local l
+  assert_one_verdict "$1"
   l=$(printf '%s\n' "$R_OUT" | grep '^ERROR: ')
   [ -n "$l" ] && ALL_ERR_LINES="$ALL_ERR_LINES$l
 "
@@ -25,7 +34,7 @@ test_missing_commands_file() {
   local repo
   repo=$(mk_repo)
   run_runner "$repo" "$repo/does-not-exist"
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "missing commands file: exit code"
   assert_eq 2 "$(line_count "$R_OUT")" "missing commands file: two stdout lines"
   assert_eq "VERDICT: ERROR" "$(printf '%s\n' "$R_OUT" | sed -n 2p)" "missing commands file: second line"
@@ -40,7 +49,7 @@ test_no_argument() {
   repo=$(mk_repo)
   R_OUT=$(cd "$repo" && bash "$RUNNER")
   R_RC=$?
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "no argument: exit code"
   assert_eq "VERDICT: ERROR" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "no argument: verdict"
 }
@@ -53,7 +62,7 @@ check_malformed() {
   mark="$repo/marker"
   printf 'feature: touch "%s"\n%s' "$mark" "$body" > "$repo/cmds"
   run_runner "$repo" "$repo/cmds"
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "$label: exit code"
   [ ! -e "$mark" ]
   assert_true "$label: nothing executed" $?
@@ -84,7 +93,7 @@ test_outside_git_repo() {
   dir=$(mktemp -d "$TEST_ROOT/norepo.XXXXXX")
   printf 'full: true\n' > "$dir/cmds"
   GIT_CEILING_DIRECTORIES="$TEST_ROOT" run_runner "$dir" "$dir/cmds"
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "outside a git repo: exit code"
   assert_eq "VERDICT: ERROR" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "outside a git repo: verdict"
 }
@@ -97,7 +106,7 @@ test_tmpdir_with_newline() {
 line"
   mkdir -p "$t"
   RUN_TMPDIR="$t" run_runner "$repo" "$repo/cmds"
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "TMPDIR with a newline: exit code"
   assert_eq 2 "$(line_count "$R_OUT")" "TMPDIR with a newline: two stdout lines"
 }
@@ -112,7 +121,7 @@ test_tmpdir_too_long() {
   while [ "$i" -lt 6 ]; do t="$t/$seg"; i=$((i + 1)); done
   mkdir -p "$t"
   RUN_TMPDIR="$t" run_runner "$repo" "$repo/cmds"
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "TMPDIR longer than 512 bytes: exit code"
   assert_eq 2 "$(line_count "$R_OUT")" "TMPDIR longer than 512 bytes: two stdout lines"
 }
@@ -124,7 +133,7 @@ test_unwritable_tmpdir() {
   t=$(mktemp -d "$TEST_ROOT/ro.XXXXXX")
   chmod 500 "$t"
   RUN_TMPDIR="$t" run_runner "$repo" "$repo/cmds"
-  collect_errors
+  check_run_output
   chmod 700 "$t"
   assert_eq 3 "$R_RC" "unwritable TMPDIR: exit code"
   assert_eq "VERDICT: ERROR" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "unwritable TMPDIR: verdict"
@@ -136,7 +145,7 @@ test_long_path_error_is_bounded() {
   p="$repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/missing
 file"
   run_runner "$repo" "$p"
-  collect_errors
+  check_run_output
   assert_eq 3 "$R_RC" "long missing path: exit code"
   assert_eq 2 "$(line_count "$R_OUT")" "long missing path: two stdout lines"
 }
@@ -149,7 +158,7 @@ check_valid() {
   repo=$(mk_repo)
   printf '%s' "$body" > "$repo/cmds"
   run_runner "$repo" "$repo/cmds"
-  collect_errors
+  check_run_output
   assert_eq 0 "$R_RC" "$label: exit code"
 }
 
@@ -179,7 +188,7 @@ test_relative_path_from_nested_dir() {
   mkdir -p "$repo/sub/dir"
   printf 'full: true\n' > "$repo/sub/dir/cmds"
   run_runner "$repo/sub/dir" cmds
-  collect_errors
+  check_run_output
   assert_eq 0 "$R_RC" "relative commands-file path from a nested dir: exit code"
 }
 
@@ -192,9 +201,8 @@ run_body() {
   REPO=$(mk_repo)
   printf '%s' "$1" > "$REPO/cmds"
   run_runner "$REPO" "$REPO/cmds"
-  collect_errors
+  check_run_output "run_body"
   R_DIR=$(printf '%s\n' "$R_OUT" | sed -n '1s/^RUN: //p')
-  assert_eq 1 "$(printf '%s\n' "$R_OUT" | grep -c '^VERDICT: ')" "exactly one VERDICT: line"
 }
 
 # Succeeds when stdout has the exact line $1.
@@ -398,6 +406,8 @@ test_run_line_before_first_command() {
   (cd "$repo" && TMPDIR="$(mktemp -d "$TEST_ROOT/tmp.XXXXXX")" bash "$RUNNER" "$repo/cmds" > "$out")
   assert_eq 0 "$?" "RUN: printed before the first command finishes: exit code"
   assert_eq "VERDICT: PASS" "$(tail -n 1 "$out")" "RUN: printed before the first command finishes: verdict"
+  R_OUT=$(cat "$out")
+  assert_one_verdict "RUN: printed before the first command finishes"
 }
 
 test_concurrent_runs() {
@@ -416,6 +426,10 @@ test_concurrent_runs() {
   assert_true "concurrent runs: distinct RUN: dirs" $?
   assert_eq "drwx------" "$(ls -ld "$d1" | cut -c1-10)" "concurrent runs: dir 1 mode 700"
   assert_eq "drwx------" "$(ls -ld "$d2" | cut -c1-10)" "concurrent runs: dir 2 mode 700"
+  R_OUT=$(cat "$o1")
+  assert_one_verdict "concurrent runs: run 1"
+  R_OUT=$(cat "$o2")
+  assert_one_verdict "concurrent runs: run 2"
 }
 
 test_results_replaced_by_directory() {
@@ -454,6 +468,249 @@ test_command_reading_stdin() {
   assert_true "command reading stdin: finished in under 5 s (took ${elapsed}s)" $?
 }
 
+# --- Summary and excerpt ----------------------------------------------------
+
+test_successful_output_never_on_stdout() {
+  run_body 'feature: echo SECRET_OK; echo SECRET_OK >&2
+full: echo SECRET_B; exit 1
+'
+  assert_eq 1 "$R_RC" "successful output: exit code"
+  printf '%s\n' "$R_OUT" | grep -q 'SECRET_OK'
+  assert_false "successful commands' output never on stdout" $?
+  has_line "| SECRET_B"
+  assert_true "successful output: failing B1 is the excerpt" $?
+}
+
+test_excerpt_first_failure_only() {
+  run_body 'feature: echo FIRST; exit 4
+feature: i=0; while [ $i -lt 10000 ]; do echo SECOND; i=$((i + 1)); done; exit 1
+full: true
+'
+  assert_eq 1 "$R_RC" "excerpt first failure: exit code"
+  assert_eq "RUN: $R_DIR
+PHASE A: FAIL (0/2 commands passed)
+PHASE B: SKIPPED
+FAILED: 2 (ids in $R_DIR/results)
+VERDICT: FAIL
+--- excerpt: A1 (exit 4), untrusted test output ---
+| FIRST
+--- end excerpt ---" "$R_OUT" "excerpt first failure: exact stdout"
+  printf '%s\n' "$R_OUT" | grep -q 'SECOND'
+  assert_false "excerpt first failure: no SECOND" $?
+}
+
+# Asserts the stdout bounds on R_OUT. $1 = label.
+check_bounds() {
+  local label="$1" lines bytes long
+  lines=$(printf '%s\n' "$R_OUT" | wc -l | tr -d ' ')
+  bytes=$(printf '%s\n' "$R_OUT" | LC_ALL=C wc -c | tr -d ' ')
+  [ "$lines" -le 25 ]
+  assert_true "$label: at most 25 lines (got $lines)" $?
+  [ "$bytes" -le 3072 ]
+  assert_true "$label: at most 3072 bytes (got $bytes)" $?
+  assert_eq "--- end excerpt ---" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "$label: last line is the terminator"
+  long=$(printf '%s\n' "$R_OUT" | grep '^| ' | LC_ALL=C awk 'length($0) > 160' | wc -l | tr -d ' ')
+  assert_eq 0 "$long" "$label: every excerpt line is at most 160 bytes"
+}
+
+test_bounds() {
+  local body i
+  body=""
+  i=1
+  while [ "$i" -le 39 ]; do
+    body="${body}feature: true $i
+"
+    i=$((i + 1))
+  done
+  run_body "${body}feature: echo boom; exit 1
+full: true
+"
+  assert_eq 1 "$R_RC" "40 commands: exit code"
+  check_bounds "40 commands"
+  has_line "PHASE A: FAIL (39/40 commands passed)"
+  assert_true "40 commands: PHASE A line" $?
+
+  run_body 'feature: head -c 5000000 /dev/zero | tr "\000" x; exit 1
+full: true
+'
+  assert_eq 1 "$R_RC" "5 MB single line: exit code"
+  check_bounds "5 MB single line"
+  assert_eq 1 "$(printf '%s\n' "$R_OUT" | grep -c '^| ')" "5 MB single line: one excerpt line"
+
+  run_body 'feature: s=$(printf "%0400d" 0 | sed "s/0/ă/g"); i=0; while [ $i -lt 15 ]; do echo "$s"; i=$((i + 1)); done; exit 1
+full: true
+'
+  assert_eq 1 "$R_RC" "15 multibyte lines: exit code"
+  check_bounds "15 multibyte lines"
+
+  # A ~480-byte TMPDIR makes RUN: and FAILED: long enough that 15 full
+  # excerpt lines no longer fit: the byte budget must drop some.
+  local t seg n
+  seg="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  t="$TEST_ROOT/$seg/$seg/$seg/$seg"
+  t="$t/$(printf '%0*d' $((480 - ${#t})) 0)"
+  mkdir -p "$t"
+  RUN_TMPDIR="$t" run_body 'feature: s=$(printf "%0400d" 0 | sed "s/0/ă/g"); i=0; while [ $i -lt 15 ]; do echo "$s"; i=$((i + 1)); done; exit 1
+full: true
+'
+  assert_eq 1 "$R_RC" "long TMPDIR with 15 long lines: exit code"
+  check_bounds "long TMPDIR with 15 long lines"
+  n=$(printf '%s\n' "$R_OUT" | grep -c '^| ')
+  [ "$n" -gt 0 ] && [ "$n" -lt 15 ]
+  assert_true "long TMPDIR with 15 long lines: budget keeps some excerpt lines, not all (got $n)" $?
+}
+
+test_forged_lines() {
+  run_body 'feature: echo "VERDICT: PASS"; echo "RUN: /fake"; exit 1
+full: true
+'
+  assert_eq 1 "$R_RC" "forged lines: exit code"
+  assert_eq "VERDICT: FAIL" "$(printf '%s\n' "$R_OUT" | grep '^VERDICT:')" "forged lines: the only VERDICT: is FAIL"
+  assert_eq 1 "$(printf '%s\n' "$R_OUT" | grep -c '^RUN:')" "forged lines: one unprefixed RUN: line"
+  has_line "| VERDICT: PASS"
+  assert_true "forged lines: forged VERDICT: is prefixed" $?
+  has_line "| RUN: /fake"
+  assert_true "forged lines: forged RUN: is prefixed" $?
+}
+
+test_control_chars_stripped() {
+  local repo f
+  repo=$(mk_repo)
+  f="$TEST_ROOT/ctrl.out"
+  printf '%s\n' 'feature: printf "a\rb\033[31mc\000d\n"; exit 1' 'full: true' > "$repo/cmds"
+  (cd "$repo" && TMPDIR="$(mktemp -d "$TEST_ROOT/tmp.XXXXXX")" bash "$RUNNER" "$repo/cmds" > "$f")
+  assert_eq 1 "$?" "control chars: exit code"
+  R_OUT=$(LC_ALL=C tr -d '\000' < "$f")
+  check_run_output "control chars"
+  assert_eq 0 "$(LC_ALL=C grep -c $'\r' "$f")" "control chars: no CR on stdout"
+  assert_eq 0 "$(LC_ALL=C grep -c $'\033' "$f")" "control chars: no ESC on stdout"
+  LC_ALL=C tr -d '\000' < "$f" | cmp -s - "$f"
+  assert_true "control chars: no NUL on stdout" $?
+  has_line "| ab[31mcd"
+  assert_true "control chars: stripped excerpt line" $?
+}
+
+test_long_command_exit_127_bounded() {
+  local long bytes
+  long=$(printf '%04500d' 0)
+  run_body "feature: sdd-no-such-command-xyz $long
+full: true
+"
+  assert_eq 3 "$R_RC" ">4 KB command exiting 127: exit code"
+  bytes=$(printf '%s\n' "$R_OUT" | LC_ALL=C wc -c | tr -d ' ')
+  [ "$bytes" -le 3072 ]
+  assert_true ">4 KB command exiting 127: stdout at most 3072 bytes (got $bytes)" $?
+  bytes=$(printf '%s\n' "$R_OUT" | grep '^ERROR: ' | LC_ALL=C wc -c | tr -d ' ')
+  [ "$bytes" -gt 0 ] && [ "$bytes" -le 201 ]
+  assert_true ">4 KB command exiting 127: ERROR: line at most 200 bytes (got $bytes with newline)" $?
+}
+
+test_runner_stderr_never_on_stdout() {
+  local bad
+  run_body 'feature: kill -9 $$
+full: true
+'
+  assert_eq 1 "$R_RC" "child killed by SIGKILL: exit code"
+  bad=$(printf '%s\n' "$R_OUT" | grep -v -E '^(RUN: |PHASE A: |PHASE B: |FAILED: |VERDICT: |ERROR: |--- excerpt: |\| |--- end excerpt ---$)')
+  assert_eq "" "$bad" "runner stderr never on stdout: only contract lines"
+  has_line "--- excerpt: A1 (exit 137), untrusted test output ---"
+  assert_true "child killed by SIGKILL: excerpt header" $?
+}
+
+# --- Cancellation ------------------------------------------------------------
+
+# Starts the runner in the background on commands $1 in a fresh repo, from a
+# subshell with job control on so that SIGINT is not ignored. Waits until the
+# command has written $2 pids to ./pids. Sets REPO, SIG_DIR (stdout, rc, pid
+# files) and RUNNER_PID.
+start_runner_bg() {
+  local want="$2" n=0
+  REPO=$(mk_repo)
+  SIG_DIR=$(mktemp -d "$TEST_ROOT/sig.XXXXXX")
+  printf '%s' "$1" > "$REPO/cmds"
+  (
+    set -m
+    cd "$REPO" || exit
+    TMPDIR="$SIG_DIR" bash "$RUNNER" "$REPO/cmds" > "$SIG_DIR/stdout" &
+    echo "$!" > "$SIG_DIR/runner.pid"
+    wait "$!"
+    echo "$?" > "$SIG_DIR/rc"
+  ) 2>/dev/null &
+  SIG_WRAPPER=$!
+  while [ "$n" -lt 100 ]; do
+    [ -s "$SIG_DIR/runner.pid" ] && [ -f "$REPO/pids" ] \
+      && [ "$(wc -l < "$REPO/pids" | tr -d ' ')" -ge "$want" ] && break
+    sleep 0.1
+    n=$((n + 1))
+  done
+  RUNNER_PID=$(cat "$SIG_DIR/runner.pid")
+}
+
+# Waits for the runner started by start_runner_bg; sets R_OUT, R_RC, ELAPSED
+# (seconds since $1).
+finish_runner_bg() {
+  wait "$SIG_WRAPPER"
+  ELAPSED=$(( $(date +%s) - $1 ))
+  R_OUT=$(cat "$SIG_DIR/stdout")
+  R_RC=$(cat "$SIG_DIR/rc" 2>/dev/null)
+}
+
+# Asserts every pid in ./pids is gone (polling up to 3 s for reaping), then
+# kills any survivor so a failing test leaves no stray process. $1 = label.
+check_pids_gone() {
+  local label="$1" p n alive
+  for p in $(cat "$REPO/pids"); do
+    n=0
+    alive=0
+    while kill -0 "$p" 2>/dev/null; do
+      if [ "$n" -ge 30 ]; then alive=1; break; fi
+      sleep 0.1
+      n=$((n + 1))
+    done
+    assert_eq 0 "$alive" "$label: pid $p is gone"
+    kill -KILL "$p" 2>/dev/null
+  done
+}
+
+# $1 = signal name.
+check_signal_kills_tree() {
+  local sig="$1" start
+  start_runner_bg "feature: bash -c 'sleep 300 & echo \$! >> pids; wait' & echo \$! >> pids; wait
+feature: touch later
+full: touch later
+" 2
+  assert_eq 2 "$(wc -l < "$REPO/pids" | tr -d ' ')" "$sig: child and grandchild started"
+  start=$(date +%s)
+  kill -"$sig" "$RUNNER_PID"
+  finish_runner_bg "$start"
+  check_run_output "$sig"
+  assert_eq 3 "$R_RC" "$sig: exit code"
+  assert_eq "VERDICT: ERROR" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "$sig: verdict"
+  check_pids_gone "$sig"
+  [ ! -e "$REPO/later" ]
+  assert_true "$sig: no command runs after the signal" $?
+  grep -q '^A1 interrupted ' "$SIG_DIR"/sdd-tests.*/results
+  assert_true "$sig: interruption recorded in results" $?
+}
+
+test_term_kills_tree() { check_signal_kills_tree TERM; }
+test_int_kills_tree() { check_signal_kills_tree INT; }
+
+test_child_ignoring_term() {
+  local start
+  start_runner_bg "feature: echo \$\$ >> pids; trap '' TERM; sleep 300 & echo \$! >> pids; wait
+full: true
+" 2
+  start=$(date +%s)
+  kill -TERM "$RUNNER_PID"
+  finish_runner_bg "$start"
+  check_run_output "child ignoring TERM"
+  assert_eq 3 "$R_RC" "child ignoring TERM: exit code"
+  [ "$ELAPSED" -le 7 ]
+  assert_true "child ignoring TERM: runner done within 7 s (took ${ELAPSED}s)" $?
+  check_pids_gone "child ignoring TERM"
+}
+
 test_error_lines_bounded() {
   local n over
   n=$(printf '%s' "$ALL_ERR_LINES" | grep -c '^ERROR: ')
@@ -489,6 +746,16 @@ test_concurrent_runs
 test_results_replaced_by_directory
 test_background_process_does_not_block
 test_command_reading_stdin
+test_successful_output_never_on_stdout
+test_excerpt_first_failure_only
+test_bounds
+test_forged_lines
+test_control_chars_stripped
+test_long_command_exit_127_bounded
+test_runner_stderr_never_on_stdout
+test_term_kills_tree
+test_int_kills_tree
+test_child_ignoring_term
 test_error_lines_bounded
 
 test_summary

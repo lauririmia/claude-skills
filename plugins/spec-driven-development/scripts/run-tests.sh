@@ -11,6 +11,11 @@ exec 2>/dev/null
 
 MAX_ERROR_LINE_BYTES=200
 MAX_TMPDIR_BYTES=512
+MAX_STDOUT_BYTES=3072
+EXCERPT_LINES=15
+# Whole excerpt line, `| ` prefix included.
+MAX_EXCERPT_LINE_BYTES=160
+GRACE_POLLS=50 # x 0.1 s = 5 s between TERM and KILL
 
 # Prints `ERROR: <reason>` as a single line of at most MAX_ERROR_LINE_BYTES
 # bytes.
@@ -130,6 +135,9 @@ FAIL_COUNT=0
 OUTCOME=""
 ERROR_REASON=""
 CUR_PGID=""
+CUR_ID=""
+CUR_CMD=""
+INTERRUPTED=""
 
 # Marks the run as a runtime ERROR; the first reason wins.
 set_error() {
@@ -139,8 +147,44 @@ set_error() {
   fi
 }
 
+# --- Cancellation ------------------------------------------------------------
+
+# kill_group: TERM to the running command's process group, up to 5 s grace,
+# then KILL to any survivor. The runner reaps the group leader on SIGCHLD, so
+# `kill -0` fails once every member has exited.
+kill_group() {
+  local pgid="$CUR_PGID" n=0
+  [ -n "$pgid" ] || return 0
+  kill -TERM -- "-$pgid" 2>/dev/null || return 0
+  while kill -0 -- "-$pgid" 2>/dev/null; do
+    if [ "$n" -ge "$GRACE_POLLS" ]; then
+      kill -KILL -- "-$pgid" 2>/dev/null
+      break
+    fi
+    sleep 0.1
+    n=$((n + 1))
+  done
+}
+
+# on_signal <name>: TERM/INT handler. Stops the running command, records the
+# interruption in results and makes the run an ERROR; no further command
+# starts.
+on_signal() {
+  trap '' TERM INT
+  INTERRUPTED=1
+  set_error "interrupted by SIG$1"
+  kill_group
+  if [ -n "$CUR_ID" ]; then
+    printf '%s interrupted %s\n' "$CUR_ID" "$CUR_CMD" >> "$RUN_DIR/results"
+  fi
+}
+
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
+
 # RUN: comes first, before any command starts.
-printf 'RUN: %s\n' "$RUN_DIR"
+RUN_LINE="RUN: $RUN_DIR"
+printf '%s\n' "$RUN_LINE"
 
 if ! exec 2>>"$RUN_DIR/runner.err"; then
   set_error "cannot open $RUN_DIR/runner.err"
@@ -160,25 +204,33 @@ set -m
 # run_cmd <id> <cmd>: runs <cmd> from the repo root with stdin /dev/null and
 # stdout+stderr in <run dir>/<id>.out, appends `<id> <exit> <cmd>` to
 # results, and returns the child's exit code. A failed runner-side write
-# (opening the .out file, appending to results) sets OUTCOME=ERROR.
+# (opening the .out file, appending to results) sets OUTCOME=ERROR; callers
+# check OUTCOME, not the return value, for that case. On TERM/INT, on_signal
+# records the command as interrupted instead.
 run_cmd() {
-  local id="$1" cmd="$2" pid rc
+  local id="$1" cmd="$2" rc
   # The runner opens the .out file itself so that a failure is detected here,
   # not mistaken for the command's own exit code.
   if ! exec 4>"$RUN_DIR/$id.out"; then
     set_error "cannot create $RUN_DIR/$id.out"
     return 1
   fi
+  CUR_ID="$id"
+  CUR_CMD="$cmd"
   bash -o pipefail -c "$cmd" </dev/null >&4 2>&1 4>&- &
-  pid=$!
+  CUR_PGID=$!
   exec 4>&-
-  CUR_PGID="$pid"
-  wait "$pid"
+  # A signal that arrived before CUR_PGID was set found no group to stop.
+  [ -n "$INTERRUPTED" ] && kill_group
+  # `wait` returns early when a trapped signal arrives.
+  wait "$CUR_PGID"
   rc=$?
   CUR_PGID=""
-  if ! printf '%s %s %s\n' "$id" "$rc" "$cmd" >> "$RUN_DIR/results"; then
+  if [ -z "$INTERRUPTED" ] \
+    && ! printf '%s %s %s\n' "$id" "$rc" "$cmd" >> "$RUN_DIR/results"; then
     set_error "cannot append to $RUN_DIR/results"
   fi
+  CUR_ID=""
   return "$rc"
 }
 
@@ -231,25 +283,68 @@ if [ -z "$OUTCOME" ]; then
   if [ "$FAIL_COUNT" -eq 0 ]; then OUTCOME=PASS; else OUTCOME=FAIL; fi
 fi
 
-# --- Summary (temporary; Task 3 replaces it) ---------------------------------
+# --- Summary -----------------------------------------------------------------
 
-if [ "$OUTCOME" = "ERROR" ]; then
-  print_error_line "$ERROR_REASON"
-  printf 'VERDICT: ERROR\n'
-  exit 3
-fi
+# print_excerpt_lines <budget>: prints the last EXCERPT_LINES lines of the
+# first failing command's output, control characters stripped, each cut so
+# that the `| `-prefixed line is at most MAX_EXCERPT_LINE_BYTES bytes. Stops
+# before the first line that does not fit in <budget> bytes (newlines
+# included).
+print_excerpt_lines() {
+  local budget="$1" line len
+  tail -n "$EXCERPT_LINES" "$RUN_DIR/$FIRST_FAIL_ID.out" \
+    | LC_ALL=C tr -d '\000-\010\013-\037\177' \
+    | LC_ALL=C cut -b "1-$((MAX_EXCERPT_LINE_BYTES - 2))" \
+    | LC_ALL=C sed 's/^/| /' \
+    | {
+        while IFS= read -r line || [ -n "$line" ]; do
+          len=$(( $(byte_len "$line") + 1 ))
+          [ "$len" -le "$budget" ] || break
+          printf '%s\n' "$line"
+          budget=$((budget - len))
+        done
+      }
+}
 
-if [ "$A_PASS" -eq "$A_TOTAL" ]; then a_status=PASS; else a_status=FAIL; fi
-printf 'PHASE A: %s (%s/%s commands passed)\n' "$a_status" "$A_PASS" "$A_TOTAL"
-if [ "$B_STATUS" = "SKIPPED" ]; then
-  printf 'PHASE B: SKIPPED\n'
-else
-  printf 'PHASE B: %s (exit %s)\n' "$B_STATUS" "$B_EXIT"
-fi
-if [ "$OUTCOME" = "FAIL" ]; then
-  printf 'FAILED: %s (ids in %s/results)\n' "$FAIL_COUNT" "$RUN_DIR"
-  printf 'VERDICT: FAIL\n'
-  exit 1
-fi
-printf 'VERDICT: PASS\n'
-exit 0
+# print_summary: everything after RUN:. Stdout stays within
+# MAX_STDOUT_BYTES: the structural lines are counted first and only the
+# remainder goes to excerpt lines.
+print_summary() {
+  local a_status out end="--- end excerpt ---" used
+  if [ "$OUTCOME" = "ERROR" ]; then
+    print_error_line "$ERROR_REASON"
+    printf 'VERDICT: ERROR\n'
+    return
+  fi
+  if [ "$A_PASS" -eq "$A_TOTAL" ]; then a_status=PASS; else a_status=FAIL; fi
+  out="PHASE A: $a_status ($A_PASS/$A_TOTAL commands passed)"
+  if [ "$B_STATUS" = "SKIPPED" ]; then
+    out="$out
+PHASE B: SKIPPED"
+  else
+    out="$out
+PHASE B: $B_STATUS (exit $B_EXIT)"
+  fi
+  if [ "$OUTCOME" = "PASS" ]; then
+    printf '%s\nVERDICT: PASS\n' "$out"
+    return
+  fi
+  out="$out
+FAILED: $FAIL_COUNT (ids in $RUN_DIR/results)
+VERDICT: FAIL
+--- excerpt: $FIRST_FAIL_ID (exit $FIRST_FAIL_EXIT), untrusted test output ---"
+  # RUN: line, structural lines and terminator, each with its newline.
+  used=$(( $(byte_len "$RUN_LINE") + 1 + $(byte_len "$out") + 1 + $(byte_len "$end") + 1 ))
+  printf '%s\n' "$out"
+  print_excerpt_lines $((MAX_STDOUT_BYTES - used))
+  printf '%s\n' "$end"
+}
+
+# Finalization: the verdict is printed once and no signal can interrupt it.
+trap '' TERM INT
+print_summary
+case "$OUTCOME" in
+  PASS) exit 0 ;;
+  FAIL) exit 1 ;;
+  *) exit 3 ;;
+esac
