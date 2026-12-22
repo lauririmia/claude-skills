@@ -279,7 +279,6 @@ acquire_lock() {
     LOCK_DIR=""
     return 2
   fi
-  LOCK_PID=$$
   printf '%s\n' "$$" > "$LOCK_DIR/pid"
   date -u +%Y-%m-%dT%H:%M:%SZ > "$LOCK_DIR/started"
   printf '%s\n' "$plan" > "$LOCK_DIR/plan"
@@ -322,9 +321,213 @@ cleanup_resources() {
   return 0
 }
 
+# ---- The report ------------------------------------------------------------
+
+# _vrl_inode <path> / _vrl_nlink <path>: GNU stat first, then BSD stat.
+_vrl_inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1" 2>/dev/null; }
+_vrl_nlink() { stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null; }
+
+# set_report_path <plan-path>: sets REPORT_NAME and REPORT_PATH
+# (<repo root>/<plan file name without .md>-VERIFY.md). Needs REPO_ROOT.
+set_report_path() {
+  local base
+  base=$(basename "$1")
+  REPORT_NAME="${base%.md}-VERIFY.md"
+  REPORT_PATH="$REPO_ROOT/$REPORT_NAME"
+}
+
+# report_path_check: the report destination is safe. Refused (2, reason on stderr):
+# tracked, symlink, exists but not a regular file, link count > 1, inode differs
+# from the one recorded at creation (REPORT_INODE), or not ignored by git.
+report_path_check() {
+  if git -C "$REPO_ROOT" ls-files --error-unmatch -- "$REPORT_NAME" >/dev/null 2>&1; then
+    _vrl_err "report '$REPORT_NAME' is tracked by git"; return 2
+  fi
+  if [ -L "$REPORT_PATH" ]; then
+    _vrl_err "report '$REPORT_NAME' is a symlink"; return 2
+  fi
+  if [ -e "$REPORT_PATH" ]; then
+    [ -f "$REPORT_PATH" ] || { _vrl_err "report '$REPORT_NAME' exists and is not a regular file"; return 2; }
+    [ "$(_vrl_nlink "$REPORT_PATH")" = 1 ] \
+      || { _vrl_err "report '$REPORT_NAME' has a link count above 1"; return 2; }
+    if [ -n "${REPORT_INODE:-}" ] && [ "$(_vrl_inode "$REPORT_PATH")" != "$REPORT_INODE" ]; then
+      _vrl_err "report '$REPORT_NAME' was replaced (inode changed)"; return 2
+    fi
+  elif [ -n "${REPORT_INODE:-}" ]; then
+    _vrl_err "report '$REPORT_NAME' disappeared (inode changed)"; return 2
+  fi
+  git -C "$REPO_ROOT" check-ignore -q -- "$REPORT_NAME" 2>/dev/null \
+    || { _vrl_err "report '$REPORT_NAME' is not ignored by git"; return 2; }
+  return 0
+}
+
+# ensure_report_ignored: appends the escaped, root-anchored rule for the report to
+# `git rev-parse --git-path info/exclude` (created if missing; a newline is added if
+# the file lacks one), then confirms with git check-ignore. Returns 0, or 2.
+ensure_report_ignored() {
+  local ex rule
+  ex=$(git -C "$REPO_ROOT" rev-parse --git-path info/exclude 2>/dev/null) \
+    || { _vrl_err "cannot locate info/exclude"; return 2; }
+  case "$ex" in /*) ;; *) ex="$REPO_ROOT/$ex" ;; esac
+  rule="/$(printf '%s' "$REPORT_NAME" | sed 's/[][\\*?!# ]/\\&/g')"
+  mkdir -p "$(dirname "$ex")" 2>/dev/null || { _vrl_err "cannot create the directory of '$ex'"; return 2; }
+  if ! { [ -f "$ex" ] && grep -qxF -- "$rule" "$ex"; }; then
+    if [ -s "$ex" ] && [ -n "$(tail -c 1 "$ex" 2>/dev/null)" ]; then
+      printf '\n' >> "$ex" || { _vrl_err "cannot write '$ex'"; return 2; }
+    fi
+    printf '%s\n' "$rule" >> "$ex" || { _vrl_err "cannot write '$ex'"; return 2; }
+  fi
+  git -C "$REPO_ROOT" check-ignore -q -- "$REPORT_NAME" 2>/dev/null \
+    || { _vrl_err "report '$REPORT_NAME' is not ignored by git even after writing '$ex'"; return 2; }
+  return 0
+}
+
+# md_inline <s>: control characters stripped, rendered as Markdown inline code, so
+# repository-derived text can never start a heading or break a line.
+md_inline() {
+  local LC_ALL=C s fence='`' pad=""
+  s=$(printf '%s' "$1" | tr -d '\000-\037\177')
+  [ -n "$s" ] || s=" "
+  while :; do
+    case "$s" in *"$fence"*) fence="$fence\`"; pad=" " ;; *) break ;; esac
+  done
+  case "$s" in '`'*|*'`') pad=" " ;; esac
+  printf '%s%s%s%s%s' "$fence" "$pad" "$s" "$pad" "$fence"
+}
+
+# diag_excerpt <file>: at most 20 lines and 2 KB of the file, control characters
+# stripped, as a 4-space-indented code block. Prints nothing if unreadable.
+diag_excerpt() {
+  local LC_ALL=C
+  [ -n "${1:-}" ] && [ -f "$1" ] || return 0
+  head -n 20 "$1" 2>/dev/null | tr -d '\000-\010\013-\037\177' \
+    | awk '{ print "    " $0 }' | head -c 2047 | awk '{ print }'
+  return 0
+}
+
+# report_write <text>: checked append of <text> plus a newline. Re-checks the path
+# first; any failure stops the loop with exit 2 (phase report).
+report_write() {
+  report_path_check || { finalize 2 "report destination unsafe" report; return 2; }
+  if ! { printf '%s\n' "$1" >> "$REPORT_PATH"; } 2>/dev/null; then
+    echo "error: cannot write report '$REPORT_PATH'" >&2
+    finalize 2 "cannot write report" report
+    return 2
+  fi
+  [ -n "${REPORT_INODE:-}" ] || REPORT_INODE=$(_vrl_inode "$REPORT_PATH")
+  return 0
+}
+
+# _report_list <file> [<what>]: one "  - `line`" bullet per non-empty line, or "  - none".
+_report_list() {
+  local line any=""
+  if [ -n "${1:-}" ] && [ -f "$1" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$line" ] || continue
+      any=1
+      printf '  - %s\n' "$(md_inline "$line")"
+    done < "$1"
+  fi
+  [ -n "$any" ] || printf '  - none\n'
+}
+
+# report_run_header: opens this run's section. Uses RUN_ID, PLAN_REL, MAX_ITER,
+# TIMEOUT_MIN, TEST_TIMEOUT_MIN, BRANCH, START_HEAD and DIRTY_FILE.
+report_run_header() {
+  report_write "
+## Run $RUN_ID
+
+- Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+- Plan: $(md_inline "$PLAN_REL")
+- Options: --max $MAX_ITER --timeout $TIMEOUT_MIN --test-timeout $TEST_TIMEOUT_MIN
+- Branch: $(md_inline "$BRANCH")
+- Starting HEAD: $(md_inline "$START_HEAD")
+- Initially dirty paths (path list only; later edits to these files are not attributed):
+$(_report_list "${DIRTY_FILE:-}")" || return 2
+  REPORT_RUN_STARTED=1
+  return 0
+}
+
+# _report_issues <file>: bullets from lines "type<TAB>key<TAB>title", or "  - none".
+_report_issues() {
+  local t k title any=""
+  if [ -n "${1:-}" ] && [ -f "$1" ]; then
+    while IFS=$'\t' read -r t k title || [ -n "$t" ]; do
+      [ -n "$t$k$title" ] || continue
+      any=1
+      printf '  - %s %s %s\n' "$(md_inline "$t")" "$(md_inline "$k")" "$(md_inline "$title")"
+    done < "$1"
+  fi
+  [ -n "$any" ] || printf '  - none\n'
+}
+
+# report_iteration <k> <session-id> <raw-verdict> <decision> <blocking-file>
+#   <p3-file> <revise-result> <changed-paths-file> <test-result>
+# The files hold "type<TAB>key<TAB>title" lines (issues) or one path per line.
+report_iteration() {
+  report_write "
+### Iteration $1
+
+- Verify session: $(md_inline "${2:-}") (continue with: claude --resume <id>)
+- Verdict: raw $(md_inline "${3:-}"), effective decision $(md_inline "${4:-}")
+- Blocking issues:
+$(_report_issues "${5:-}")
+- Non-blocking (P3) issues:
+$(_report_issues "${6:-}")
+- Revise result: $(md_inline "${7:-n/a}")
+- Paths changed by revise:
+$(_report_list "${8:-}")
+- Test result: $(md_inline "${9:-n/a}")"
+}
+
+# report_stop <reason> <phase> <code> [child_rc] [stderr_file]
+# Optional globals: UNVERIFIED_REVISE_K (+ UNVERIFIED_CHANGED_FILE) when a revise
+# ran that no later verify judged; MANUAL_CHECKS_FILE for a successful stop.
+report_stop() {
+  local reason="${1:-}" phase="${2:-}" code="${3:-}" child_rc="${4:-}" err="${5:-}" text diag
+  text="
+### Stop: $(md_inline "$reason")
+
+- Phase: $(md_inline "$phase")
+- Exit code: $code"
+  [ -z "$child_rc" ] || text="$text
+- Failed child exit status: $child_rc"
+  if [ -n "${UNVERIFIED_REVISE_K:-}" ]; then
+    text="$text
+- Note: remaining issues = last verified findings (iteration $UNVERIFIED_REVISE_K); changes since revise $UNVERIFIED_REVISE_K started are unverified."
+    if [ -n "${UNVERIFIED_CHANGED_FILE:-}" ] && [ -f "$UNVERIFIED_CHANGED_FILE" ]; then
+      text="$text
+- Paths changed since the pre-revise manifest:
+$(_report_list "$UNVERIFIED_CHANGED_FILE")"
+    fi
+  fi
+  if [ "$code" = 0 ]; then
+    text="$text
+- Manual checks from the plan:
+$(_report_list "${MANUAL_CHECKS_FILE:-}")"
+  fi
+  diag=$(diag_excerpt "$err")
+  if [ -n "$diag" ]; then
+    text="$text
+- Diagnostics (stderr of the failed child):
+
+$diag"
+  fi
+  report_write "$text"
+}
+
+# record_stop <code> <reason> <phase> [child_rc] [stderr_file]: finalize's hook.
+# Writes nothing if the run header was never written (preflight failures) or if the
+# stop is itself a report failure.
+record_stop() {
+  [ -n "${REPORT_RUN_STARTED:-}" ] || return 0
+  [ "${3:-}" != report ] || return 0
+  report_stop "$2" "$3" "$1" "${4:-}" "${5:-}"
+}
+
 # finalize <code> <reason> <phase> [child_rc] [stderr_file]: the only stop routine.
 # Order is fixed by the spec: issue log (Task 11 hook) -> stop record (Task 5
-# hook) -> release lock and temp dir -> exactly one SDD-LOOP-EXIT line -> exit.
+# routine) -> release lock and temp dir -> exactly one SDD-LOOP-EXIT line -> exit.
 # Re-entry (e.g. a signal while finalizing) returns without doing anything.
 finalize() {
   local code="${1:-2}" reason="${2:-}" phase="${3:-}" child_rc="${4:-}" stderr_file="${5:-}"
@@ -359,7 +562,6 @@ install_traps() {
   trap '_vrl_on_exit' EXIT
   trap 'finalize 143 "terminated (TERM)" "${SDD_LOOP_PHASE:-lock}"' TERM
   trap 'finalize 130 "interrupted (INT)" "${SDD_LOOP_PHASE:-lock}"' INT
-  trap 'finalize 129 "hangup (HUP)" "${SDD_LOOP_PHASE:-lock}"' HUP
 }
 
 main() {

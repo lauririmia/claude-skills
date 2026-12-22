@@ -483,4 +483,251 @@ test_lock
 test_tmp_and_run_id
 test_finalize
 
+# ---- Task 5: the report ----------------------------------------------------
+RNAME='x-1-PLAN-VERIFY.md'
+# rrun <dir> <code>: eval <code> in a subshell from <dir> with the report globals
+# set (REPO_ROOT, REPORT_NAME, REPORT_PATH). Sets R2_OUT, R2_ERR, R2_RC.
+rrun() {
+  local dir="$1" code="$2"
+  R2_OUT=$( ( cd "$dir" || exit 99
+    REPO_ROOT=$(pwd -P); REPORT_NAME="$RNAME"; REPORT_PATH="$REPO_ROOT/$REPORT_NAME"
+    eval "$code" ) 2>"$TEST_ROOT/rrun.err" )
+  R2_RC=$?
+  R2_ERR=$(cat "$TEST_ROOT/rrun.err")
+}
+HDR='PLAN_REL=docs/plan.md; MAX_ITER=3; TIMEOUT_MIN=4; TEST_TIMEOUT_MIN=5; BRANCH=feature/x; START_HEAD=abc123; DIRTY_FILE="$REPO_ROOT/dirty.lst"; RUN_ID=r1;'
+
+test_report_set_path() {
+  local r rp
+  r=$(mk_loop_repo); rp=$(cd "$r" && pwd -P)
+  rrun "$r" 'set_report_path /a/b/02-foo-4-PLAN.md; echo "$REPORT_NAME|$REPORT_PATH"'
+  assert_eq "02-foo-4-PLAN-VERIFY.md|$rp/02-foo-4-PLAN-VERIFY.md" "$R2_OUT" "report path: name without .md + -VERIFY.md at repo root"
+}
+test_ensure_report_ignored() {
+  local r ex wt n name
+  r=$(mk_loop_repo); ex="$r/.git/info/exclude"
+  rrun "$r" 'ensure_report_ignored'
+  assert_eq 0 "$R2_RC" "ignore: ok"
+  assert_true "ignore: rule written" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
+  assert_true "ignore: check-ignore agrees" "$(git -C "$r" check-ignore -q -- "$RNAME"; echo $?)"
+  rrun "$r" 'ensure_report_ignored'
+  assert_eq 1 "$(grep -cxF "/$RNAME" "$ex")" "ignore: idempotent, rule present once"
+  rm -f "$ex"
+  rrun "$r" 'ensure_report_ignored'
+  assert_eq 0 "$R2_RC" "ignore: missing exclude file created"
+  assert_true "ignore: rule in recreated file" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
+  printf 'keepme' > "$ex"
+  rrun "$r" 'ensure_report_ignored'
+  assert_eq 0 "$R2_RC" "ignore: exclude without trailing newline ok"
+  assert_true "ignore: old last line kept intact" "$(grep -qxF keepme "$ex"; echo $?)"
+  assert_true "ignore: rule on its own line" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
+  # linked worktree: git's own info/exclude for that worktree
+  wt="$TEST_ROOT/wt-ign.$$"
+  git -C "$r" worktree add -q -b feature/z "$wt" main >/dev/null 2>&1
+  rrun "$wt" 'ensure_report_ignored; git rev-parse --git-path info/exclude'
+  assert_eq 0 "$R2_RC" "ignore: linked worktree ok"
+  case "$R2_OUT" in /*) ex="$R2_OUT" ;; *) ex="$wt/$R2_OUT" ;; esac
+  assert_true "ignore: linked worktree rule in its exclude file" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
+  assert_true "ignore: linked worktree check-ignore" "$(git -C "$wt" check-ignore -q -- "$RNAME"; echo $?)"
+  # a negation in .gitignore overrides info/exclude -> refused
+  r=$(mk_loop_repo)
+  printf '!/%s\n' "$RNAME" >> "$r/.gitignore"
+  rrun "$r" 'ensure_report_ignored'
+  assert_eq 2 "$R2_RC" "ignore: negation rule refused"
+  assert_true "ignore: negation reason" "$(printf '%s' "$R2_ERR" | grep -q 'not ignored'; echo $?)"
+  assert_eq "" "$R2_OUT" "ignore: nothing on stdout"
+  # metacharacters are escaped, not interpreted
+  r=$(mk_loop_repo)
+  for name in 'a\b' 'a*b' 'a?b' 'a[b' 'a!b' 'a#b' ' lead' 'trail '; do
+    RNAME="$name"
+    rrun "$r" 'ensure_report_ignored'
+    assert_eq 0 "$R2_RC" "escape: [$name] accepted"
+    assert_true "escape: [$name] ignored" "$(git -C "$r" check-ignore -q -- "$name"; echo $?)"
+  done
+  RNAME='x-1-PLAN-VERIFY.md'
+  assert_false "escape: * is literal" "$(git -C "$r" check-ignore -q -- aXb; echo $?)"
+  assert_false "escape: ? is literal" "$(git -C "$r" check-ignore -q -- aZb; echo $?)"
+  n=$(git -C "$r" check-ignore -q -- other.md; echo $?)
+  assert_eq 1 "$n" "escape: unrelated file not ignored"
+}
+test_report_path_check() {
+  local r
+  r=$(mk_loop_repo)
+  rrun "$r" 'report_path_check'
+  assert_eq 2 "$R2_RC" "path check: not ignored refused"
+  assert_true "path check: not-ignored reason" "$(printf '%s' "$R2_ERR" | grep -q 'not ignored'; echo $?)"
+  rrun "$r" 'ensure_report_ignored; report_path_check'
+  assert_eq 0 "$R2_RC" "path check: missing but ignored ok"
+  rrun "$r" 'ensure_report_ignored; echo a > "$REPORT_PATH"; report_path_check'
+  assert_eq 0 "$R2_RC" "path check: regular ignored file ok"
+  # tracked
+  r=$(mk_loop_repo)
+  rrun "$r" 'ensure_report_ignored; echo a > "$REPORT_NAME"; git add -f "$REPORT_NAME"; git commit -q -m t; report_path_check'
+  assert_eq 2 "$R2_RC" "path check: tracked refused"
+  assert_true "path check: tracked reason" "$(printf '%s' "$R2_ERR" | grep -q 'tracked'; echo $?)"
+  # symlink
+  r=$(mk_loop_repo)
+  rrun "$r" 'ensure_report_ignored; echo a > t.txt; ln -s t.txt "$REPORT_NAME"; report_path_check'
+  assert_eq 2 "$R2_RC" "path check: symlink refused"
+  assert_true "path check: symlink reason" "$(printf '%s' "$R2_ERR" | grep -q 'symlink'; echo $?)"
+  # directory
+  r=$(mk_loop_repo)
+  rrun "$r" 'ensure_report_ignored; mkdir "$REPORT_NAME"; report_path_check'
+  assert_eq 2 "$R2_RC" "path check: directory refused"
+  assert_true "path check: directory reason" "$(printf '%s' "$R2_ERR" | grep -q 'regular file'; echo $?)"
+  # hardlink
+  r=$(mk_loop_repo)
+  rrun "$r" 'ensure_report_ignored; echo a > "$REPORT_NAME"; ln "$REPORT_NAME" other.lnk; report_path_check'
+  assert_eq 2 "$R2_RC" "path check: hard link refused"
+  assert_true "path check: hard link reason" "$(printf '%s' "$R2_ERR" | grep -q 'link count'; echo $?)"
+  # negation after the exclude rule was written
+  r=$(mk_loop_repo)
+  rrun "$r" 'ensure_report_ignored; printf "!/%s\n" "$REPORT_NAME" >> .gitignore; report_path_check'
+  assert_eq 2 "$R2_RC" "path check: negation refused"
+}
+test_report_write() {
+  local r before
+  r=$(mk_loop_repo)
+  # inode swap between two writes
+  rrun "$r" 'RUN_ID=r; ensure_report_ignored; report_write one; echo z > n.tmp; mv n.tmp "$REPORT_NAME"; report_write two; echo notreached'
+  assert_eq 2 "$R2_RC" "write: inode swap exits 2"
+  assert_eq "SDD-LOOP-EXIT: r 2" "$R2_OUT" "write: inode swap, only EXIT line"
+  assert_true "write: inode swap reason" "$(printf '%s' "$R2_ERR" | grep -q 'changed'; echo $?)"
+  assert_eq "z" "$(cat "$r/$RNAME")" "write: swapped file untouched"
+  # plain appends keep order, text taken verbatim
+  r=$(mk_loop_repo)
+  rrun "$r" 'ensure_report_ignored; report_write "first line"; report_write "second line"; cat "$REPORT_PATH"'
+  assert_eq "first line
+second line" "$R2_OUT" "write: appends in order"
+  # unwritable report -> status 2 and a reason on stderr
+  if [ "$(id -u)" != 0 ]; then
+    r=$(mk_loop_repo)
+    : > "$r/$RNAME"; chmod 444 "$r/$RNAME"
+    rrun "$r" 'RUN_ID=r; ensure_report_ignored; report_write hi; echo notreached'
+    assert_eq 2 "$R2_RC" "write: unwritable report exits 2"
+    assert_eq "SDD-LOOP-EXIT: r 2" "$R2_OUT" "write: unwritable, only EXIT line"
+    assert_true "write: unwritable reason on stderr" "$(printf '%s' "$R2_ERR" | grep -qi 'report'; echo $?)"
+    chmod 644 "$r/$RNAME"
+  fi
+  # append-only across runs
+  r=$(mk_loop_repo)
+  printf 'a.txt\n' > "$r/dirty.lst"
+  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header; cp "$REPORT_PATH" first.copy'
+  before=$(wc -c < "$r/first.copy" | tr -d ' ')
+  rrun "$r" "$HDR"' RUN_ID=r2; ensure_report_ignored; report_run_header'
+  assert_eq 2 "$(grep -c '^## Run ' "$r/$RNAME")" "append: two Run sections"
+  assert_eq "$(cat "$r/first.copy")" "$(head -c "$before" "$r/$RNAME")" "append: first run untouched"
+}
+test_md_inline() {
+  rrun . 'md_inline plain'
+  assert_eq '`plain`' "$R2_OUT" "md_inline: plain"
+  rrun . 'md_inline "# x"'
+  assert_eq '`# x`' "$R2_OUT" "md_inline: heading text is inline code"
+  rrun . 'md_inline "$(printf "\n## y")"'
+  assert_eq '`## y`' "$R2_OUT" "md_inline: newline stripped"
+  rrun . 'md_inline "$(printf "a\001b\033[0m")"'
+  assert_eq '`ab[0m`' "$R2_OUT" "md_inline: control chars stripped"
+  rrun . 'md_inline "a\`b"'
+  assert_eq '`` a`b ``' "$R2_OUT" "md_inline: backtick uses a longer fence"
+  rrun . 'md_inline ""'
+  assert_eq '` `' "$R2_OUT" "md_inline: empty"
+}
+test_diag_excerpt() {
+  local f n
+  f="$TEST_ROOT/diag.txt"
+  rrun . 'i=1; while [ $i -le 100 ]; do echo "line $i"; i=$((i+1)); done > "'"$f"'"; diag_excerpt "'"$f"'"'
+  assert_eq 20 "$(printf '%s\n' "$R2_OUT" | wc -l | tr -d ' ')" "diag: at most 20 lines"
+  assert_eq "    line 1" "$(printf '%s\n' "$R2_OUT" | sed -n 1p)" "diag: indented by 4 spaces"
+  rrun . 'i=0; while [ $i -lt 5000 ]; do printf x; i=$((i+1)); done > "'"$f"'"; diag_excerpt "'"$f"'" | wc -c'
+  n=$(printf '%s' "$R2_OUT" | tr -d ' ')
+  assert_true "diag: at most 2 KB" "$([ "$n" -le 2048 ]; echo $?)"
+  assert_true "diag: not empty" "$([ "$n" -gt 100 ]; echo $?)"
+  printf 'a\001b\rc\033[31md\n' > "$f"
+  rrun . 'diag_excerpt "'"$f"'"'
+  assert_eq "    abc[31md" "$R2_OUT" "diag: control chars stripped"
+  printf '# not a heading\n' > "$f"
+  rrun . 'diag_excerpt "'"$f"'"'
+  assert_eq "    # not a heading" "$R2_OUT" "diag: heading text stays inside the indented block"
+  rrun . 'diag_excerpt /nonexistent/file; echo rc=$?'
+  assert_eq "rc=0" "$R2_OUT" "diag: missing file prints nothing"
+}
+test_report_header_iteration_stop() {
+  local r rep f
+  r=$(mk_loop_repo); rep="$r/$RNAME"
+  printf 'a.txt\nb c.txt\n' > "$r/dirty.lst"
+  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header'
+  assert_true "header: run heading" "$(grep -q '^## Run r1$' "$rep"; echo $?)"
+  assert_true "header: plan" "$(grep -qF 'docs/plan.md' "$rep"; echo $?)"
+  assert_true "header: options" "$(grep -qF -e '--max 3' -e '--timeout 4' "$rep"; echo $?)"
+  assert_true "header: test-timeout" "$(grep -qF -e '--test-timeout 5' "$rep"; echo $?)"
+  assert_true "header: branch" "$(grep -qF 'feature/x' "$rep"; echo $?)"
+  assert_true "header: start HEAD" "$(grep -qF 'abc123' "$rep"; echo $?)"
+  assert_true "header: dirty path 1" "$(grep -qF 'a.txt' "$rep"; echo $?)"
+  assert_true "header: dirty path with space" "$(grep -qF 'b c.txt' "$rep"; echo $?)"
+  # no dirty paths
+  r=$(mk_loop_repo); rep="$r/$RNAME"; : > "$r/dirty.lst"
+  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header'
+  assert_true "header: no dirty paths says none" "$(grep -qx '  - none' "$rep"; echo $?)"
+  # iteration with heading-injection attempts in titles
+  f="$r/blocking.lst"
+  printf 'P1\tk1\t# x\nP2\tk2\tfirst\n## y\n' > "$f"
+  printf 'P3\tk3\tnice to have\n' > "$r/p3.lst"
+  printf 'src/a.sh\nsrc/b.sh\n' > "$r/changed.lst"
+  rrun "$r" "$HDR"' report_iteration 1 sess-uuid REVISE REVISE "'"$f"'" "'"$r"'/p3.lst" "fixed 1 / not real 0 / total 1" "'"$r"'/changed.lst" "VERDICT: PASS (/run/dir)"'
+  assert_eq 0 "$R2_RC" "iteration: ok"
+  assert_true "iteration: heading" "$(grep -q '^### Iteration 1$' "$rep"; echo $?)"
+  assert_true "iteration: session id" "$(grep -qF 'sess-uuid' "$rep"; echo $?)"
+  assert_true "iteration: blocking key" "$(grep -qF 'k1' "$rep"; echo $?)"
+  assert_true "iteration: p3 listed" "$(grep -qF 'nice to have' "$rep"; echo $?)"
+  assert_true "iteration: changed path" "$(grep -qF 'src/b.sh' "$rep"; echo $?)"
+  assert_true "iteration: revise result" "$(grep -qF 'fixed 1 / not real 0 / total 1' "$rep"; echo $?)"
+  assert_true "iteration: test result" "$(grep -qF 'VERDICT: PASS' "$rep"; echo $?)"
+  assert_eq 2 "$(grep -c '^#' "$rep")" "iteration: no injected headings (only Run + Iteration)"
+  # stop: failure, with unverified note, changed paths and diagnostics
+  printf 'oops\nsecond\n' > "$r/err.txt"
+  printf 'src/c.sh\n' > "$r/unv.lst"
+  rrun "$r" "$HDR"' UNVERIFIED_REVISE_K=2; UNVERIFIED_CHANGED_FILE="'"$r"'/unv.lst"; report_stop "tests failed" tests 1 7 "'"$r"'/err.txt"'
+  assert_eq 0 "$R2_RC" "stop: ok"
+  assert_true "stop: heading" "$(grep -q '^### Stop: ' "$rep"; echo $?)"
+  assert_true "stop: reason" "$(grep -qF 'tests failed' "$rep"; echo $?)"
+  assert_true "stop: phase" "$(grep -qF 'tests' "$rep"; echo $?)"
+  assert_true "stop: child status" "$(grep -qF '7' "$rep"; echo $?)"
+  assert_true "stop: diagnostics indented" "$(grep -qx '    oops' "$rep"; echo $?)"
+  assert_true "stop: unverified note" "$(grep -qF 'remaining issues = last verified findings (iteration 2); changes since revise 2 started are unverified' "$rep"; echo $?)"
+  assert_true "stop: unverified paths" "$(grep -qF 'src/c.sh' "$rep"; echo $?)"
+  # stop: heading injection via the reason
+  rrun "$r" "$HDR"' report_stop "$(printf "x\n## evil")" verify 1'
+  assert_eq 0 "$(grep -c '^## evil' "$rep")" "stop: reason cannot start a heading"
+  # stop: success lists manual checks, no unverified note
+  r=$(mk_loop_repo); rep="$r/$RNAME"
+  printf 'check the UI\n' > "$r/manual.lst"
+  rrun "$r" "$HDR"' ensure_report_ignored; MANUAL_CHECKS_FILE="'"$r"'/manual.lst"; report_stop "clean verify" verify 0'
+  assert_true "stop success: manual checks" "$(grep -qF 'check the UI' "$rep"; echo $?)"
+  assert_false "stop success: no unverified note" "$(grep -qF 'are unverified' "$rep"; echo $?)"
+}
+test_record_stop_via_finalize() {
+  local r rep
+  r=$(mk_loop_repo); rep="$r/$RNAME"; : > "$r/dirty.lst"
+  rrun "$r" 'RUN_ID=r9; ensure_report_ignored; finalize 2 "early stop" preflight'
+  assert_eq "SDD-LOOP-EXIT: r9 2" "$R2_OUT" "record_stop: finalize before header, one EXIT line"
+  assert_true "record_stop: nothing written before the run header" "$([ ! -e "$rep" ]; echo $?)"
+  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header; finalize 1 "max iterations reached" verify 3'
+  assert_eq 1 "$R2_RC" "record_stop: exit code kept"
+  assert_true "record_stop: stop section written" "$(grep -q '^### Stop: ' "$rep"; echo $?)"
+  assert_true "record_stop: reason in report" "$(grep -qF 'max iterations reached' "$rep"; echo $?)"
+}
+test_install_traps_no_hup() {
+  assert_false "install_traps: no HUP trap" "$(declare -f install_traps | grep -q 'HUP'; echo $?)"
+  assert_false "no LOCK_PID variable" "$(grep -q 'LOCK_PID' "$SCRIPT"; echo $?)"
+}
+test_report_set_path
+test_ensure_report_ignored
+test_report_path_check
+test_report_write
+test_md_inline
+test_diag_excerpt
+test_report_header_iteration_stop
+test_record_stop_via_finalize
+test_install_traps_no_hup
+
 test_summary
