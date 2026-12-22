@@ -130,13 +130,13 @@ Then commit the result the same way as Step 3d: if `GLOSSARY.md` (or any file th
 
 ### Step 5 — Finish the branch
 
-Tests were already run during `sdd:implement` and `sdd:verify` — do not ask the user whether to re-run them, and do not re-run them before the merge. The one exception is the post-merge check inside Option 1 (Merge Locally), which runs only when the merge result could differ from the code already tested. Invoke `superpowers:finishing-a-development-branch` to handle the remainder:
+Tests were already run during `sdd:implement` and `sdd:revise` — do not ask the user whether to re-run them, and do not re-run them before the merge. The one exception is the post-merge check inside Option 1 (Merge Locally), which runs only when the merge result could differ from the code already tested. Invoke `superpowers:finishing-a-development-branch` to handle the remainder:
 
 > Using `superpowers:finishing-a-development-branch` to complete the branch.
 
 Always include these two overrides with the invocation:
 
-> **OVERRIDE:** Tests were already verified during `sdd:implement`/`sdd:verify` in this same session — skip Step 1 (test verification) and proceed directly to Step 2 (Detect Environment).
+> **OVERRIDE:** Tests were already verified during `sdd:implement`/`sdd:revise` in this same session — skip Step 1 (test verification) and proceed directly to Step 2 (Detect Environment).
 >
 > **OVERRIDE (Option 1, Merge Locally):** After `git pull` and `git merge`, before running "Verify tests on merged result", compare the code that was tested with the code that was merged: `git rev-parse HEAD^{tree}` (the base branch after the merge) against `git rev-parse <feature-branch>^{tree}` (the feature branch tip, i.e. what was tested). If the two tree ids are identical — and Step 2 did not record *untested code committed* — skip the test command and say in one line that the merged tree is identical to the tested one. In every other case (the ids differ, or untested code was committed) run the test command as usual and treat a failure exactly as that skill describes.
 
