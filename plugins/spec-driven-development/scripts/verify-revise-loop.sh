@@ -770,6 +770,7 @@ finalize() {
   SDD_LOOP_FINALIZING=1
   FIN_CODE=$code; FIN_REASON=$reason; FIN_PHASE=$phase; FIN_CHILD_CLEAR=""; FIN_PENDING=""
   ISSUE_LOG_STATUS=unchanged
+  _vrl_refresh_changed
   if declare -F finalize_issue_log >/dev/null 2>&1; then
     finalize_issue_log || true
   fi
@@ -836,14 +837,15 @@ _vrl_cancel_child() {
   return 0
 }
 
-# _vrl_interrupt_changed: an interruption during or after a revise that no verify
-# judged: the paths changed since its pre-revise manifest, when still computable
-# (REVISE_PRE_MANIFEST, REVISE_PREHEAD); sets UNVERIFIED_CHANGED_FILE.
-_vrl_interrupt_changed() {
+# _vrl_refresh_changed: while a revise is unverified, recomputes the paths changed
+# since its pre-revise manifest against the current tree (REVISE_PRE_MANIFEST,
+# REVISE_PREHEAD), so later changes (post-revise tests, a following verify) are
+# listed too; sets UNVERIFIED_CHANGED_FILE. Keeps the earlier list if fingerprinting fails.
+_vrl_refresh_changed() {
   local post out
-  [ -n "${UNVERIFIED_REVISE_K:-}" ] && [ -z "${UNVERIFIED_CHANGED_FILE:-}" ] || return 0
+  [ -n "${UNVERIFIED_REVISE_K:-}" ] || return 0
   [ -n "${REVISE_PRE_MANIFEST:-}" ] && [ -f "$REVISE_PRE_MANIFEST" ] && [ -d "${TMP_DIR:-}" ] || return 0
-  post="$TMP_DIR/interrupt.post"; out="$TMP_DIR/interrupt.changed"
+  post="$TMP_DIR/refresh.post"; out="$TMP_DIR/refresh.changed"
   write_manifest "$post" 2>/dev/null || return 0
   manifest_changed_paths "$REVISE_PRE_MANIFEST" "$post" "${REVISE_PREHEAD:-}" 2>/dev/null \
     | tr '\0' '\n' > "$out" || return 0
@@ -865,7 +867,7 @@ _vrl_on_signal() {
   SDD_LOOP_INTERRUPTING=$code
   [ -z "${SDD_LOOP_PRE_RUN:-}" ] || printf 'interrupted before start\n' >&2
   _vrl_cancel_child
-  _vrl_interrupt_changed
+  _vrl_refresh_changed
   # IT_REPORTED is set but empty only while an iteration's section is still open.
   if [ -n "${REPORT_RUN_STARTED:-}" ] && [ -n "${IT_REPORTED+x}" ] && [ -z "$IT_REPORTED" ] \
     && declare -F _iter_report >/dev/null 2>&1; then

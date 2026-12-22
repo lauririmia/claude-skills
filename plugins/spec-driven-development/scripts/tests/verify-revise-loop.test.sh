@@ -2586,4 +2586,64 @@ test_cleanup_ignores_inherited_env() {
 }
 test_cleanup_ignores_inherited_env
 
+# ---- Unverified changed paths are refreshed at stop time ---------------------------
+
+# e2e_has_path <label> <path>: stop record lists the path as changed.
+e2e_has_path() { assert_true "$1" "$(printf '%s\n' "$E_REPORT" | grep -F 'Paths changed since' -A20 | grep -qF -- "$2"; echo $?)"; }
+
+test_unverified_paths_post_revise_tests() {
+  # (a) the revise changes one file; the post-revise tests change a second one and fail.
+  e2e_setup '`echo t > two.txt; false`'
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 'echo r > one.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  e2e_run
+  assert_true "unverified refresh a: nonzero exit" "$([ "$E_RC" != 0 ]; echo $?)"
+  e2e_has_path "unverified refresh a: revise path listed" "one.txt"
+  e2e_has_path "unverified refresh a: post-revise tests path listed" "two.txt"
+  # same for the issue log
+  il_e2e_setup "$LOG_ORIG" '`echo t > two.txt; false`'
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 'echo r > one.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  e2e_run
+  e2e_log_has "unverified refresh a log: revise path" "Unverified changed path: \`one.txt\`"
+  e2e_log_has "unverified refresh a log: tests path" "Unverified changed path: \`two.txt\`"
+}
+
+test_unverified_paths_next_verify() {
+  # (b) the revise changes one file (tests pass); the next verify changes another and
+  # violates its postconditions.
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 'echo r > one.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_hook 3 'echo v > three.txt'
+  fake_out 3 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$E_RC" "unverified refresh b: exit 2"
+  e2e_has_path "unverified refresh b: revise path listed" "one.txt"
+  e2e_has_path "unverified refresh b: verify path listed" "three.txt"
+}
+
+test_unverified_paths_fallback() {
+  # (c) fingerprinting fails at stop time: keep the earlier list.
+  local r
+  r=$(mk_loop_repo)
+  printf 'one.txt\n' > "$TEST_ROOT/fb.old"
+  : > "$TEST_ROOT/fb.pre"
+  R_OUT=$(cd "$r" && TMP_DIR="$TEST_ROOT" UNVERIFIED_REVISE_K=1 UNVERIFIED_CHANGED_FILE="$TEST_ROOT/fb.old" \
+    REVISE_PRE_MANIFEST="$TEST_ROOT/fb.pre" bash -c '
+      . "$1"
+      write_manifest() { return 1; }
+      _vrl_refresh_changed
+      printf "%s" "$UNVERIFIED_CHANGED_FILE"' _ "$SCRIPT" 2>&1)
+  assert_eq "$TEST_ROOT/fb.old" "$R_OUT" "unverified refresh c: earlier list kept when fingerprinting fails"
+}
+
+test_unverified_paths_post_revise_tests
+test_unverified_paths_next_verify
+test_unverified_paths_fallback
+
+
 test_summary
