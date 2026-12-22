@@ -730,4 +730,291 @@ test_report_header_iteration_stop
 test_record_stop_via_finalize
 test_install_traps_no_hup
 
+# ---- Test commands, manual checks, runner call (Task 6) ----------------------
+
+# mkplan <name> <text...>: writes <text> (printf %b-free, literal) into $TEST_ROOT/plans/<name>.
+mkplan() {
+  mkdir -p "$TEST_ROOT/plans"
+  printf '%s' "$2" > "$TEST_ROOT/plans/$1"
+  printf '%s\n' "$TEST_ROOT/plans/$1"
+}
+# xtc <plan>: runs extract_test_commands; sets X_RC, X_ERR, X_FEATURE (file content), X_FULL.
+xtc() {
+  local ef="$TEST_ROOT/xtc.err" vf="$TEST_ROOT/xtc.vars"
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/xtmp.XXXXXX")
+  ( extract_test_commands "$1" 2>"$ef"; rc=$?
+    { printf '%s\n' "$rc"; printf '%s\n' "${FEATURE_CMDS_FILE:-}"; printf '%s' "${FULL_CMD:-}"; } > "$vf"
+    exit "$rc" ) >/dev/null 2>&1
+  X_RC=$(sed -n 1p "$vf")
+  X_ERR=$(cat "$ef")
+  local ff; ff=$(sed -n 2p "$vf")
+  X_FEATURE=""; [ -n "$ff" ] && [ -f "$ff" ] && X_FEATURE=$(cat "$ff")
+  X_FULL=$(sed -n '3,$p' "$vf")
+}
+GOODPLAN='# P
+
+## Test Commands
+
+- **Feature tests:** `bash a.sh` and `bash b.sh`
+- **Full suite:** `bash all.sh`
+
+## Other
+'
+test_extract_real_plan() {
+  local real="$TESTS_DIR/../../../../docs/01-test-runner-script-3-PLAN.md"
+  xtc "$real"
+  assert_eq 0 "$X_RC" "real plan: parses"
+  assert_eq "bash plugins/spec-driven-development/scripts/tests/run-tests.test.sh && bash plugins/spec-driven-development/scripts/tests/skill-text.test.sh" "$X_FEATURE" "real plan: feature command (one segment)"
+  case "$X_FULL" in
+    'for t in plugins/*/scripts/tests/test_*.sh'*'|| exit 1; done') assert_eq 0 0 "real plan: full command" ;;
+    *) assert_eq "for-loop" "$X_FULL" "real plan: full command" ;;
+  esac
+}
+test_extract_ok_variants() {
+  local p
+  xtc "$(mkplan good.md "$GOODPLAN")"
+  assert_eq 0 "$X_RC" "good: status"
+  assert_eq "bash a.sh
+bash b.sh" "$X_FEATURE" "good: two feature segments"
+  assert_eq "bash all.sh" "$X_FULL" "good: full"
+  # CRLF
+  p=$(mkplan crlf.md "$(printf '## Test Commands\r\n\r\n- **Feature tests:** `x one`\r\n- **Full suite:** `y two`\r\n')")
+  xtc "$p"
+  assert_eq 0 "$X_RC" "crlf: status"
+  assert_eq "x one" "$X_FEATURE" "crlf: no CR in feature"
+  assert_eq "y two" "$X_FULL" "crlf: no CR in full"
+  # no trailing newline, section last
+  p=$(mkplan nonl.md "$(printf '## Test Commands\n- **Feature tests:** `x`\n- **Full suite:** `y`')")
+  xtc "$p"
+  assert_eq 0 "$X_RC" "no trailing newline: status"
+  assert_eq "y" "$X_FULL" "no trailing newline: full"
+  # trailing prose after the Full segment is not a segment
+  p=$(mkplan prose.md "$(printf '## Test Commands\n- **Feature tests:** `x`\n- **Full suite:** `y` (all of it, confirmed)\n')")
+  xtc "$p"
+  assert_eq "y" "$X_FULL" "prose after segment ignored"
+  # shell metacharacters stay byte for byte and are not expanded
+  p=$(mkplan meta.md "$(printf '%s\n' '## Test Commands' '- **Feature tests:** `a | b && c "d" '"'"'e'"'"' $HOME` `echo $(id)`' '- **Full suite:** `true`')")
+  xtc "$p"
+  assert_eq 0 "$X_RC" "meta: status"
+  assert_eq 'a | b && c "d" '"'"'e'"'"' $HOME
+echo $(id)' "$X_FEATURE" "meta: feature commands byte for byte"
+}
+test_extract_malformed() {
+  local base='- **Feature tests:** `x`
+- **Full suite:** `y`
+'
+  xtc "$(mkplan m1.md "# P
+$base")"; assert_eq 2 "$X_RC" "no section"
+  xtc "$(mkplan m2.md "## Test Commands
+$base
+## Test Commands
+$base")"; assert_eq 2 "$X_RC" "duplicated section"
+  xtc "$(mkplan m3.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Feature tests:** \`x2\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "duplicate Feature entry"
+  xtc "$(mkplan m4.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`y\`
+- **Full suite:** \`y2\`
+")"; assert_eq 2 "$X_RC" "duplicate Full entry"
+  xtc "$(mkplan m5.md "## Test Commands
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "missing Feature entry"
+  xtc "$(mkplan m6.md "## Test Commands
+- **Feature tests:** \`x\`
+")"; assert_eq 2 "$X_RC" "missing Full entry"
+  xtc "$(mkplan m7.md "## Test Commands
+- **Feature tests:** \`x\`
+  \`more\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "continuation under Feature"
+  xtc "$(mkplan m8.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`y\`
+    \`z\`
+")"; assert_eq 2 "$X_RC" "continuation under Full"
+  xtc "$(mkplan m9.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`y\` \`z\`
+")"; assert_eq 2 "$X_RC" "Full with two segments"
+  xtc "$(mkplan m10.md "## Test Commands
+- **Feature tests:** none
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "Feature with no segment"
+  xtc "$(mkplan m11.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** none
+")"; assert_eq 2 "$X_RC" "Full with no segment"
+  xtc "$(mkplan m12.md "## Test Commands
+- **Feature tests:** \`x\` \`  \`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "blank Feature command"
+  xtc "$(mkplan m13.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`<full suite command>\`
+")"; assert_eq 2 "$X_RC" "placeholder Full"
+  xtc "$(mkplan m14.md "## Test Commands
+- **Feature tests:** \`<cmd>\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "placeholder Feature"
+  xtc "$(mkplan m15.md "## Test Commands
+- **Feature tests:** \`TO CONFIRM\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "TO CONFIRM Feature"
+  xtc "$(mkplan m16.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`TO CONFIRM\`
+")"; assert_eq 2 "$X_RC" "TO CONFIRM Full"
+  xtc "$(mkplan m17.md "## Test Commands
+- **Feature tests:** \`x
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "unbalanced backtick"
+  # a redirect is not a placeholder
+  xtc "$(mkplan m18.md "## Test Commands
+- **Feature tests:** \`cat < in > out\`
+- **Full suite:** \`y\`
+")"; assert_eq 0 "$X_RC" "redirects are not placeholders"
+  xtc "$TEST_ROOT/plans/m1.md"
+  assert_true "invalid: error names the problem" "$(printf '%s' "$X_ERR" | grep -q 'Test Commands'; echo $?)"
+}
+test_extract_manual_checks() {
+  local p out
+  p=$(mkplan mc1.md '# P
+
+## Manual verification (extra)
+
+Check A.
+- Check B
+
+## Next
+
+Not this.
+')
+  out=$(extract_manual_checks "$p")
+  assert_true "manual: includes check A" "$(printf '%s\n' "$out" | grep -qx 'Check A.'; echo $?)"
+  assert_true "manual: includes check B" "$(printf '%s\n' "$out" | grep -qx -- '- Check B'; echo $?)"
+  assert_false "manual: stops at next heading" "$(printf '%s\n' "$out" | grep -q 'Not this'; echo $?)"
+  assert_false "manual: heading line excluded" "$(printf '%s\n' "$out" | grep -q 'Manual verification'; echo $?)"
+  p=$(mkplan mc2.md "$(printf '## Manual verification\r\nCheck C\r\n')")
+  out=$(extract_manual_checks "$p")
+  assert_eq "Check C" "$(printf '%s\n' "$out" | grep -v '^$')" "manual: CRLF stripped, last section, no trailing newline issue"
+  p=$(mkplan mc3.md '## Manual verification
+last line without newline')
+  out=$(extract_manual_checks "$p")
+  assert_true "manual: no trailing newline" "$(printf '%s\n' "$out" | grep -qx 'last line without newline'; echo $?)"
+  p=$(mkplan mc4.md '## Other
+text
+')
+  assert_eq "no manual verification section in the plan" "$(extract_manual_checks "$p")" "manual: absent section"
+  p=$(mkplan mc5.md '## Manuals
+text
+')
+  assert_eq "no manual verification section in the plan" "$(extract_manual_checks "$p")" "manual: similar heading is not matched"
+  assert_true "manual: real plan" "$(extract_manual_checks "$TESTS_DIR/../../../../docs/01-test-runner-script-3-PLAN.md" | grep -q 'throwaway repo'; echo $?)"
+}
+test_write_commands_file() {
+  local out="$TEST_ROOT/cmds.txt"
+  FEATURE_CMDS_FILE="$TEST_ROOT/fc.txt"
+  printf '%s\n' 'a | b && c "d" '"'"'e'"'"' $HOME' 'second' > "$FEATURE_CMDS_FILE"
+  FULL_CMD='make all; echo "$X"'
+  write_commands_file "$out"
+  assert_eq 'feature: a | b && c "d" '"'"'e'"'"' $HOME
+feature: second
+full: make all; echo "$X"' "$(cat "$out")" "commands file: feature then full, byte for byte"
+}
+
+# fake runner: prints $FAKE_RUNNER_OUT (a file), exits $FAKE_RUNNER_RC.
+mk_fake_runner() {
+  local dir="$1"
+  mkdir -p "$dir"
+  cat > "$dir/run-tests.sh" <<'STUB'
+#!/usr/bin/env bash
+cp "$1" "${FAKE_RUNNER_SAW:-/dev/null}" 2>/dev/null
+cat "$FAKE_RUNNER_OUT"
+exit "${FAKE_RUNNER_RC:-0}"
+STUB
+}
+gate() { # gate <rc> <stdout-text>
+  local d="$TEST_ROOT/fake-runner"
+  mk_fake_runner "$d"
+  printf '%s' "$2" > "$TEST_ROOT/fake.out"
+  export FAKE_RUNNER_OUT="$TEST_ROOT/fake.out" FAKE_RUNNER_RC="$1" FAKE_RUNNER_SAW="$TEST_ROOT/fake.saw"
+  SDD_LOOP_SCRIPT_DIR="$d"
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/gtmp.XXXXXX")
+  FEATURE_CMDS_FILE="$TEST_ROOT/fc.txt"; printf 'ft\n' > "$FEATURE_CMDS_FILE"
+  FULL_CMD='fullcmd'
+  run_tests_gate "$3"
+}
+test_run_tests_gate() {
+  local saved="$SDD_LOOP_SCRIPT_DIR"
+  gate 0 'RUN: /x/run1
+PHASE A: PASS (1/1 commands passed)
+VERDICT: PASS
+' it1
+  assert_eq PASS "$T_VERDICT" "gate: PASS"
+  assert_eq /x/run1 "$T_RUNDIR" "gate: run dir"
+  assert_eq 'feature: ft
+full: fullcmd' "$(cat "$TEST_ROOT/fake.saw")" "gate: runner got the commands file"
+  gate 1 'RUN: /x/run2
+VERDICT: FAIL
+| VERDICT: PASS
+' it2
+  assert_eq FAIL "$T_VERDICT" "gate: FAIL (prefixed excerpt line ignored)"
+  gate 3 'ERROR: boom
+VERDICT: ERROR
+' it3
+  assert_eq ERROR "$T_VERDICT" "gate: ERROR"
+  gate 0 'VERDICT: PASS
+VERDICT: PASS
+' it4
+  assert_eq ERROR "$T_VERDICT" "gate: two VERDICT lines"
+  gate 0 'VERDICT: PASS
+VERDICT: FAIL
+' it4b
+  assert_eq ERROR "$T_VERDICT" "gate: conflicting VERDICT lines"
+  gate 2 'VERDICT: PASS
+' it5
+  assert_eq ERROR "$T_VERDICT" "gate: exit 2"
+  gate 0 'RUN: /x/run6
+no verdict here
+' it6
+  assert_eq ERROR "$T_VERDICT" "gate: missing verdict"
+  gate 0 'VERDICT: FAIL
+' it7
+  assert_eq ERROR "$T_VERDICT" "gate: verdict disagrees with exit code"
+  gate 1 'VERDICT: PASS
+' it8
+  assert_eq ERROR "$T_VERDICT" "gate: exit 1 with PASS"
+  gate 0 'prefix VERDICT: PASS
+' it9
+  assert_eq ERROR "$T_VERDICT" "gate: prefixed verdict is not a verdict"
+  gate 0 'VERDICT: PASS' 'we/ird label'
+  assert_eq PASS "$T_VERDICT" "gate: odd label sanitized, no trailing newline"
+  SDD_LOOP_SCRIPT_DIR="$saved"
+}
+test_run_tests_gate_real_runner() {
+  local d p
+  d=$(mk_repo)
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/rtmp.XXXXXX")
+  FEATURE_CMDS_FILE="$d/fc.txt"; printf 'true\nfalse\n' > "$FEATURE_CMDS_FILE"
+  FULL_CMD='true'
+  ( cd "$d" && TMPDIR="$TEST_ROOT" run_tests_gate real; printf '%s %s' "$T_VERDICT" "$T_RUNDIR" > "$d/res" )
+  case "$(cat "$d/res")" in
+    'FAIL '/*) assert_eq 0 0 "real runner: FAIL with a run dir" ;;
+    *) assert_eq "FAIL /dir" "$(cat "$d/res")" "real runner: FAIL with a run dir" ;;
+  esac
+  printf 'true\n' > "$FEATURE_CMDS_FILE"
+  ( cd "$d" && TMPDIR="$TEST_ROOT" run_tests_gate real2; printf '%s' "$T_VERDICT" > "$d/res" )
+  assert_eq PASS "$(cat "$d/res")" "real runner: PASS"
+}
+test_extract_real_plan
+test_extract_ok_variants
+test_extract_malformed
+test_extract_manual_checks
+test_write_commands_file
+test_run_tests_gate
+test_run_tests_gate_real_runner
+
 test_summary

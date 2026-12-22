@@ -564,6 +564,166 @@ install_traps() {
   trap 'finalize 130 "interrupted (INT)" "${SDD_LOOP_PHASE:-lock}"' INT
 }
 
+# ---- Test commands, manual checks and the runner ----------------------------
+
+# extract_test_commands <plan>: sets FEATURE_CMDS_FILE (one Feature command per
+# line, byte for byte) and FULL_CMD. Parsed with awk, never evaluated. Returns 0,
+# or 2 with the reason on stderr (the caller picks the phase: preflight/commands).
+extract_test_commands() {
+  local plan="${1:-}" out line reason="" any_err="" dir
+  [ -f "$plan" ] && [ -r "$plan" ] || { _vrl_err "plan '$plan' is not readable"; return 2; }
+  out=$(awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function err(m) { print "E:" m; bad = 1 }
+    function check(cmd, what,   t, u) {
+      t = trim(cmd)
+      if (t == "") { err(what " command is empty"); return 0 }
+      if (index(cmd, "\r") > 0) { err(what " command contains a carriage return"); return 0 }
+      if (t ~ /^<[^<>]*>$/) { err(what " command is a placeholder: " t); return 0 }
+      u = toupper(t)
+      if (u == "TO CONFIRM") { err(what " command is TO CONFIRM"); return 0 }
+      return 1
+    }
+    # Splits the part of the line after the label into backtick segments.
+    function segments(rest, what, kind,   n, parts, i, k) {
+      n = split(rest, parts, bt)
+      if ((n - 1) % 2 != 0) { err(what " line has unbalanced backticks"); return 0 }
+      k = 0
+      for (i = 2; i < n; i += 2) {
+        k++
+        if (check(parts[i], what)) print kind ":" parts[i]
+      }
+      return k
+    }
+    BEGIN { bt = sprintf("%c", 96); sections = 0; insec = 0; nf = 0; nu = 0; last = "" }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (substr(line, 1, 3) == "## ") {
+        insec = 0
+        if (trim(line) == "## Test Commands") { sections++; insec = 1; last = "" }
+        next
+      }
+      if (!insec) next
+      if (substr(line, 1, 21) == "- **Feature tests:** " || line == "- **Feature tests:**") {
+        nf++; last = "F"
+        if (nf == 1) { fseg = segments(substr(line, 21), "Feature tests", "F") }
+        next
+      }
+      if (substr(line, 1, 18) == "- **Full suite:** " || line == "- **Full suite:**") {
+        nu++; last = "U"
+        if (nu == 1) { useg = segments(substr(line, 18), "Full suite", "U") }
+        next
+      }
+      if (substr(line, 1, 2) == "- ") { last = ""; next }
+      if (last != "" && line ~ /^[ \t]+[^ \t]/) {
+        err((last == "F" ? "Feature tests" : "Full suite") " entry has an indented continuation line")
+      }
+    }
+    END {
+      if (sections == 0) err("no ## Test Commands section in the plan")
+      if (sections > 1) err("## Test Commands appears more than once")
+      if (sections == 1) {
+        if (nf == 0) err("no Feature tests entry")
+        if (nf > 1) err("Feature tests entry appears more than once")
+        if (nu == 0) err("no Full suite entry")
+        if (nu > 1) err("Full suite entry appears more than once")
+        if (nf == 1 && fseg < 1) err("Feature tests entry has no command")
+        if (nu == 1 && useg != 1) err("Full suite entry must have exactly one command, has " useg)
+      }
+    }
+  ' "$plan") || { _vrl_err "cannot parse the test commands of plan '$plan'"; return 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      E:*) [ -n "$reason" ] || reason="${line#E:}"; any_err=1 ;;
+    esac
+  done <<EOF_OUT
+$out
+EOF_OUT
+  if [ -n "$any_err" ]; then
+    _vrl_err "test commands of plan '$plan' are invalid: $reason"
+    return 2
+  fi
+  dir="${TMP_DIR:-${TMPDIR:-/tmp}}"
+  FEATURE_CMDS_FILE=$(mktemp "$dir/sdd-loop-feature.XXXXXX") \
+    || { _vrl_err "cannot create a temp file"; return 2; }
+  FULL_CMD=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      F:*) printf '%s\n' "${line#F:}" >> "$FEATURE_CMDS_FILE" ;;
+      U:*) FULL_CMD="${line#U:}" ;;
+    esac
+  done <<EOF_OUT
+$out
+EOF_OUT
+  return 0
+}
+
+# extract_manual_checks <plan>: prints the text under the plan's heading starting
+# with "## Manual verification" up to the next "## " heading, or the sentence
+# "no manual verification section in the plan".
+extract_manual_checks() {
+  local plan="${1:-}" res
+  [ -f "$plan" ] && [ -r "$plan" ] || { _vrl_err "plan '$plan' is not readable"; return 2; }
+  res=$(awk '
+    BEGIN { st = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (substr(line, 1, 3) == "## ") {
+        if (st == 1) st = 2
+        if (st == 0 && substr(line, 1, 22) == "## Manual verification") { st = 1; found = 1; next }
+      }
+      if (st == 1) print line
+    }
+    END { if (!found) print "no manual verification section in the plan" }
+  ' "$plan") || { _vrl_err "cannot read the manual checks of plan '$plan'"; return 2; }
+  printf '%s\n' "$res"
+}
+
+# write_commands_file <out>: the runner's commands file (feature:/full: lines) from
+# FEATURE_CMDS_FILE and FULL_CMD.
+write_commands_file() {
+  local out="${1:-}" line
+  [ -n "$out" ] || { _vrl_err "write_commands_file: no output path"; return 2; }
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf 'feature: %s\n' "$line"
+    done < "$FEATURE_CMDS_FILE"
+    printf 'full: %s\n' "$FULL_CMD"
+  } > "$out" 2>/dev/null || { _vrl_err "cannot write the commands file '$out'"; return 2; }
+  return 0
+}
+
+# run_tests_gate <label>: runs the plan's tests through run-tests.sh. Sets
+# T_VERDICT (PASS|FAIL|ERROR), T_RUNDIR (the runner's run dir, may be empty),
+# T_OUT_FILE and T_ERR_FILE. Only exit 0/1/3 with exactly one unprefixed
+# "VERDICT: PASS|FAIL|ERROR" line that agrees with the exit code is trusted.
+run_tests_gate() {
+  local label dir cmds rc nverd verdict
+  label=$(printf '%s' "${1:-run}" | tr -c 'A-Za-z0-9._-' '_')
+  dir="${TMP_DIR:-${TMPDIR:-/tmp}}"
+  T_VERDICT=ERROR
+  T_RUNDIR=""
+  cmds="$dir/tests-$label.cmds"
+  T_OUT_FILE="$dir/tests-$label.out"
+  T_ERR_FILE="$dir/tests-$label.err"
+  write_commands_file "$cmds" || return 0
+  bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds" > "$T_OUT_FILE" 2> "$T_ERR_FILE"
+  rc=$?
+  T_RUNDIR=$(sed -n 's/^RUN: //p' "$T_OUT_FILE" | head -n 1)
+  case "$rc" in 0|1|3) ;; *) return 0 ;; esac
+  nverd=$(grep -c '^VERDICT:' "$T_OUT_FILE")
+  [ "$nverd" = 1 ] || return 0
+  verdict=$(grep '^VERDICT:' "$T_OUT_FILE")
+  case "$rc:$verdict" in
+    '0:VERDICT: PASS') T_VERDICT=PASS ;;
+    '1:VERDICT: FAIL') T_VERDICT=FAIL ;;
+    '3:VERDICT: ERROR') T_VERDICT=ERROR ;;
+  esac
+  return 0
+}
+
 main() {
   case "${1:-}" in
     --help)
