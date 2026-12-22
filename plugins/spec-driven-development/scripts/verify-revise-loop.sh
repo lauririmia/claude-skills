@@ -255,6 +255,113 @@ check_tools() {
   return 0
 }
 
+# acquire_lock <plan-abs-path>: atomic mkdir of the repository-wide lock (under the
+# git common dir, so linked worktrees exclude each other). Sets LOCK_DIR. On
+# success writes pid, started and plan files into it and returns 0. If the
+# directory already exists (live, stale or without metadata) prints its contents
+# and the manual recovery command to stderr and returns 2. No stale reclamation.
+acquire_lock() {
+  local plan="${1:-}" common f
+  common=$(git rev-parse --git-common-dir 2>/dev/null) \
+    && common=$(cd "$common" 2>/dev/null && pwd -P) \
+    || { _vrl_err "cannot locate the git common directory"; return 2; }
+  LOCK_DIR="$common/sdd-verify-revise-loop.lock"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    {
+      echo "error: another verify-revise loop holds the lock (or a crashed run left it): $LOCK_DIR"
+      for f in pid started plan; do
+        if [ -f "$LOCK_DIR/$f" ]; then
+          printf '  %s: %s\n' "$f" "$(head -n 1 "$LOCK_DIR/$f" 2>/dev/null)"
+        fi
+      done
+      echo "If you have confirmed that no loop is running, remove it with: rm -r $LOCK_DIR"
+    } >&2
+    LOCK_DIR=""
+    return 2
+  fi
+  LOCK_PID=$$
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$LOCK_DIR/started"
+  printf '%s\n' "$plan" > "$LOCK_DIR/plan"
+  return 0
+}
+
+# release_lock: removes the lock only if it still holds this run's PID.
+release_lock() {
+  [ -n "${LOCK_DIR:-}" ] && [ -d "$LOCK_DIR" ] || return 0
+  if [ "$(head -n 1 "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ]; then
+    rm -rf "$LOCK_DIR"
+  fi
+  return 0
+}
+
+# setup_tmp: sets TMP_DIR, a private (mode 700) temp dir removed on every exit path.
+setup_tmp() {
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sdd-loop.XXXXXX") \
+    || { _vrl_err "cannot create a private temp dir"; return 2; }
+  chmod 700 "$TMP_DIR" || { _vrl_err "cannot restrict the temp dir"; return 2; }
+  return 0
+}
+
+# init_run_id: RUN_ID = start timestamp (UTC) + PID.
+init_run_id() {
+  RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+}
+
+# emit_run: the one SDD-LOOP-RUN line (stdout carries only RUN and EXIT lines).
+emit_run() {
+  printf 'SDD-LOOP-RUN: %s %s\n' "$RUN_ID" "$REPORT_PATH"
+}
+
+# cleanup_resources: idempotent; releases the lock and removes the temp dir.
+cleanup_resources() {
+  release_lock
+  if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+  return 0
+}
+
+# finalize <code> <reason> <phase> [child_rc] [stderr_file]: the only stop routine.
+# Order is fixed by the spec: issue log (Task 11 hook) -> stop record (Task 5
+# hook) -> release lock and temp dir -> exactly one SDD-LOOP-EXIT line -> exit.
+# Re-entry (e.g. a signal while finalizing) returns without doing anything.
+finalize() {
+  local code="${1:-2}" reason="${2:-}" phase="${3:-}" child_rc="${4:-}" stderr_file="${5:-}"
+  if [ -n "${SDD_LOOP_FINALIZING:-}" ]; then
+    return 0
+  fi
+  SDD_LOOP_FINALIZING=1
+  if declare -F finalize_issue_log >/dev/null 2>&1; then
+    finalize_issue_log "$code" "$reason" "$phase" || true
+  fi
+  if declare -F record_stop >/dev/null 2>&1; then
+    record_stop "$code" "$reason" "$phase" "$child_rc" "$stderr_file" || true
+  fi
+  cleanup_resources
+  printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$code"
+  exit "$code"
+}
+
+# _vrl_on_exit: EXIT trap. A normal stop already went through finalize; anything
+# else is an unexpected exit, reported once as code 2.
+_vrl_on_exit() {
+  local rc=$?
+  if [ -z "${SDD_LOOP_FINALIZING:-}" ]; then
+    [ "$rc" -ne 0 ] || rc=2
+    finalize "$rc" "unexpected exit" "${SDD_LOOP_PHASE:-lock}"
+  fi
+  cleanup_resources
+}
+
+# install_traps: call only after the lock is acquired.
+install_traps() {
+  trap '_vrl_on_exit' EXIT
+  trap 'finalize 143 "terminated (TERM)" "${SDD_LOOP_PHASE:-lock}"' TERM
+  trap 'finalize 130 "interrupted (INT)" "${SDD_LOOP_PHASE:-lock}"' INT
+  trap 'finalize 129 "hangup (HUP)" "${SDD_LOOP_PHASE:-lock}"' HUP
+}
+
 main() {
   case "${1:-}" in
     --help)

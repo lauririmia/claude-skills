@@ -388,4 +388,99 @@ test_check_repo_state_refused
 test_submodules
 test_check_tools
 
+# drive <dir> <code>: runs <code> in a fresh bash that sources the script, from <dir>.
+# Sets D_OUT, D_ERR (stdout/stderr) and D_RC.
+drive() {
+  local dir="$1" code="$2"
+  D_OUT=$(cd "$dir" && bash -c ". \"$SCRIPT\"; $code" 2>"$TEST_ROOT/drive.err")
+  D_RC=$?
+  D_ERR=$(cat "$TEST_ROOT/drive.err")
+}
+test_lock() {
+  local r lock wt
+  r=$(mk_loop_repo); lock="$r/.git/sdd-verify-revise-loop.lock"
+  drive "$r" 'acquire_lock /x/plan-1-PLAN.md; echo "rc=$?"; echo "$LOCK_DIR"'
+  assert_eq "rc=0" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "lock: acquired"
+  assert_true "lock: dir exists" "$([ -d "$lock" ]; echo $?)"
+  assert_true "lock: pid file" "$([ -s "$lock/pid" ]; echo $?)"
+  assert_true "lock: start file" "$([ -s "$lock/started" ]; echo $?)"
+  assert_eq "/x/plan-1-PLAN.md" "$(cat "$lock/plan")" "lock: plan file"
+  # second acquire: refused with contents and recovery command
+  drive "$r" 'acquire_lock /y/plan-1-PLAN.md'
+  assert_eq 2 "$D_RC" "lock: second acquire refused"
+  assert_eq "" "$D_OUT" "lock: refusal prints nothing on stdout"
+  assert_true "lock: refusal shows contents" "$(printf '%s' "$D_ERR" | grep -q '/x/plan-1-PLAN.md'; echo $?)"
+  assert_true "lock: refusal shows recovery" "$(printf '%s' "$D_ERR" | grep -qF "rm -r $lock"; echo $?)"
+  # lock from a linked worktree of the same repo is refused
+  wt="$TEST_ROOT/wt.$$"
+  git -C "$r" worktree add -q -b feature/y "$wt" main >/dev/null 2>&1
+  drive "$wt" 'acquire_lock /z/plan-1-PLAN.md'
+  assert_eq 2 "$D_RC" "lock: linked worktree refused"
+  # stale lock without metadata still refused
+  rm -r "$lock"; mkdir "$lock"
+  drive "$r" 'acquire_lock /y/plan-1-PLAN.md'
+  assert_eq 2 "$D_RC" "lock: stale lock without metadata refused"
+  assert_true "lock: stale lock left in place" "$([ -d "$lock" ]; echo $?)"
+  rm -r "$lock"
+  # release leaves a lock owned by another PID, removes our own
+  drive "$r" 'acquire_lock /p-1-PLAN.md; echo 999999 > "$LOCK_DIR/pid"; release_lock'
+  assert_true "lock: foreign-pid lock kept" "$([ -d "$lock" ]; echo $?)"
+  rm -r "$lock"
+  drive "$r" 'acquire_lock /p-1-PLAN.md; release_lock'
+  assert_true "lock: own lock released" "$([ ! -e "$lock" ]; echo $?)"
+}
+test_tmp_and_run_id() {
+  local r d
+  r=$(mk_loop_repo)
+  drive "$r" 'setup_tmp; stat -c %a "$TMP_DIR" 2>/dev/null || stat -f %Lp "$TMP_DIR"; echo "$TMP_DIR"'
+  assert_eq "700" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "tmp: mode 700"
+  d=$(printf '%s\n' "$D_OUT" | sed -n 2p)
+  assert_true "tmp: survives without trap (sourced helper only)" "$([ -d "$d" ]; echo $?)"
+  rm -rf "$d"
+  drive "$r" 'init_run_id; echo "$RUN_ID"; echo "$$"'
+  assert_eq "$(printf '%s\n' "$D_OUT" | sed -n 2p)" "$(printf '%s\n' "$D_OUT" | sed -n 1p | sed 's/.*-//')" "run id: ends with pid"
+  assert_true "run id: timestamp prefix" "$(printf '%s\n' "$D_OUT" | sed -n 1p | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9]+$'; echo $?)"
+  drive "$r" 'RUN_ID=abc; REPORT_PATH=/r/report.md; emit_run'
+  assert_eq "SDD-LOOP-RUN: abc /r/report.md" "$D_OUT" "emit_run: single line"
+}
+test_finalize() {
+  local r lock tmpf code
+  r=$(mk_loop_repo); lock="$r/.git/sdd-verify-revise-loop.lock"
+  tmpf="$TEST_ROOT/tmpdir.path"
+  # success path
+  drive "$r" 'RUN_ID=rid1; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps; echo "$TMP_DIR" > "'"$tmpf"'"; finalize 0 done verify'
+  assert_eq 0 "$D_RC" "finalize: exit code 0"
+  assert_eq "SDD-LOOP-EXIT: rid1 0" "$D_OUT" "finalize: only EXIT line on stdout"
+  assert_true "finalize: tmp removed (success)" "$([ ! -e "$(cat "$tmpf")" ]; echo $?)"
+  assert_true "finalize: lock released" "$([ ! -e "$lock" ]; echo $?)"
+  # error path
+  drive "$r" 'RUN_ID=rid2; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps; echo "$TMP_DIR" > "'"$tmpf"'"; finalize 2 "bad thing" preflight 7'
+  assert_eq 2 "$D_RC" "finalize error: exit code"
+  assert_eq "SDD-LOOP-EXIT: rid2 2" "$D_OUT" "finalize error: EXIT line"
+  assert_true "finalize error: tmp removed" "$([ ! -e "$(cat "$tmpf")" ]; echo $?)"
+  assert_true "finalize error: lock released" "$([ ! -e "$lock" ]; echo $?)"
+  # called twice (second call re-entered from the EXIT trap path): one EXIT line
+  drive "$r" 'RUN_ID=rid3; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps; trap "finalize 1 again verify" EXIT; finalize 1 first verify'
+  assert_eq "SDD-LOOP-EXIT: rid3 1" "$D_OUT" "finalize twice: exactly one EXIT line"
+  # re-entry guard while finalizing
+  drive "$r" 'RUN_ID=rid4; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps; record_stop() { finalize 1 inner verify; echo reentered-returned >&2; }; finalize 0 done verify'
+  assert_eq "SDD-LOOP-EXIT: rid4 0" "$D_OUT" "finalize re-entry: one EXIT line, first code wins"
+  # TERM path
+  drive "$r" 'RUN_ID=rid5; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps; echo "$TMP_DIR" > "'"$tmpf"'"; kill -TERM $$; sleep 1'
+  assert_eq 143 "$D_RC" "finalize TERM: exit 143"
+  assert_eq "SDD-LOOP-EXIT: rid5 143" "$D_OUT" "finalize TERM: EXIT line"
+  assert_true "finalize TERM: tmp removed" "$([ ! -e "$(cat "$tmpf")" ]; echo $?)"
+  assert_true "finalize TERM: lock released" "$([ ! -e "$lock" ]; echo $?)"
+  # unexpected exit without finalize still cleans up and reports once
+  drive "$r" 'RUN_ID=rid6; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps; echo "$TMP_DIR" > "'"$tmpf"'"; exit 0'
+  assert_eq "SDD-LOOP-EXIT: rid6 2" "$D_OUT" "unexpected exit: reported as 2"
+  assert_true "unexpected exit: tmp removed" "$([ ! -e "$(cat "$tmpf")" ]; echo $?)"
+  assert_true "unexpected exit: lock released" "$([ ! -e "$lock" ]; echo $?)"
+  code=$D_RC
+  assert_eq 2 "$code" "unexpected exit: code 2"
+}
+test_lock
+test_tmp_and_run_id
+test_finalize
+
 test_summary
