@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Text checks for the skills that drive run-tests.sh (implement, revise, plan).
+# Run from the repo root: bash plugins/spec-driven-development/scripts/tests/skill-text.test.sh
+
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILLS_DIR="$TESTS_DIR/../../skills"
+# shellcheck source=test_helpers.sh
+. "$TESTS_DIR/test_helpers.sh"
+trap cleanup_test_root EXIT
+
+IMPLEMENT="$SKILLS_DIR/implement/SKILL.md"
+REVISE="$SKILLS_DIR/revise/SKILL.md"
+PLAN="$SKILLS_DIR/plan/SKILL.md"
+
+# Strings both test-loop skills must contain (fixed-string match).
+REQUIRED_STRINGS=(
+  "run-tests.sh"
+  "run_in_background"
+  "Monitor"
+  "STALL"
+  "LONG"
+  "RERUN:"
+  "0/PASS"
+  "1/FAIL"
+  "3/ERROR"
+  "3 consecutive"
+  "commands passed"
+  "SDD_CMDS_EOF"
+  "untrusted"
+)
+
+test_loop_skill() {
+  local file="$1" name="$2" s
+  [ -f "$file" ]
+  assert_true "$name exists" $?
+
+  # Bracketed space so this file itself stays clear of the plain phrase
+  # (the plan checks the whole plugin with a recursive grep).
+  grep -qi "testing[ ]subagent" "$file"
+  assert_false "$name has no testing-subagent mention" $?
+
+  for s in "${REQUIRED_STRINGS[@]}"; do
+    grep -qF -- "$s" "$file"
+    assert_true "$name contains '$s'" $?
+  done
+}
+
+test_revise_rereads_test_commands() {
+  grep -n "re-read.*Test Commands" "$REVISE" > /dev/null
+  assert_true "revise re-reads ## Test Commands before Step 3" $?
+}
+
+test_plan_override_9() {
+  local block
+  # OVERRIDE 9 runs from its heading line up to the "Follow every other"
+  # line that closes the overrides.
+  block=$(awk '/OVERRIDE 9/ {on=1} on && /^Follow every other/ {exit} on {print}' "$PLAN")
+  [ -n "$block" ]
+  assert_true "plan has an OVERRIDE 9 block" $?
+
+  local s
+  for s in "single-line" "non-interactive" "manual checks"; do
+    printf '%s\n' "$block" | grep -qF -- "$s"
+    assert_true "plan OVERRIDE 9 contains '$s'" $?
+  done
+}
+
+test_loop_skill "$IMPLEMENT" "implement/SKILL.md"
+test_loop_skill "$REVISE" "revise/SKILL.md"
+test_revise_rereads_test_commands
+test_plan_override_9
+
+test_summary
