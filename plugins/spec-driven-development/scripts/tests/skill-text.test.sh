@@ -90,7 +90,8 @@ test_plan_override_9() {
   assert_true "plan has an OVERRIDE 9 block" $?
 
   local s
-  for s in "single-line" "non-interactive" "manual checks" "exit 0" "! grep"; do
+  for s in "single-line" "non-interactive" "manual checks" "exit 0" "! grep" \
+           "exactly one" "single line" "backtick-delimited" "continuation" "## Manual verification"; do
     printf '%s\n' "$block" | grep -qF -- "$s"
     assert_true "plan OVERRIDE 9 contains '$s'" $?
   done
