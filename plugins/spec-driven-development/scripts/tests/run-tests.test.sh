@@ -180,6 +180,36 @@ full: true
 '
   check_valid "zero Phase A commands" 'full: true
 '
+  check_valid "whitespace before the prefix" ' feature: true
+	extra: true
+  full: true
+'
+  check_valid "whitespace between prefix and colon" 'feature : true
+extra	: true
+full 	 : true
+'
+}
+
+test_repo_path_with_spaces() {
+  local repo top
+  repo="$TEST_ROOT/repo with space"
+  mkdir -p "$repo/sub dir"
+  git -C "$repo" init -q
+  top=$(cd "$repo" && pwd -P)
+  printf 'feature: true\nfull: pwd -P > "pwd out"\n' > "$repo/sub dir/my cmds"
+  RUN_TMPDIR="$TEST_ROOT/tmp with space"
+  mkdir -p "$RUN_TMPDIR"
+  run_runner "$repo/sub dir" "my cmds"
+  unset RUN_TMPDIR
+  check_run_output "repo path with spaces"
+  assert_eq 0 "$R_RC" "repo path with spaces: exit code"
+  assert_eq "VERDICT: PASS" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "repo path with spaces: verdict"
+  case "$(printf '%s\n' "$R_OUT" | sed -n 1p)" in
+    "RUN: $TEST_ROOT/tmp with space/sdd-tests."*|"RUN: $(cd "$TEST_ROOT/tmp with space" && pwd -P)/sdd-tests."*)
+      assert_true "repo path with spaces: run dir in the spaced TMPDIR" 0 ;;
+    *) assert_true "repo path with spaces: run dir in the spaced TMPDIR" 1 ;;
+  esac
+  assert_eq "$top" "$(cat "$repo/pwd out" 2>/dev/null)" "repo path with spaces: commands run from the spaced repo root"
 }
 
 test_relative_path_from_nested_dir() {
@@ -558,6 +588,18 @@ full: true
   n=$(printf '%s\n' "$R_OUT" | grep -c '^| ')
   [ "$n" -gt 0 ] && [ "$n" -lt 15 ]
   assert_true "long TMPDIR with 15 long lines: budget keeps some excerpt lines, not all (got $n)" $?
+
+  # When the budget drops lines, the newest ones (the failure summary) stay.
+  RUN_TMPDIR="$t" run_body 'feature: s=$(printf "%0400d" 0 | sed "s/0/ă/g"); i=0; while [ $i -lt 14 ]; do echo "$s"; i=$((i + 1)); done; echo SDD-LAST-LINE; exit 1
+full: true
+'
+  assert_eq 1 "$R_RC" "long TMPDIR, newest lines kept: exit code"
+  check_bounds "long TMPDIR, newest lines kept"
+  n=$(printf '%s\n' "$R_OUT" | grep -c '^| ')
+  [ "$n" -gt 0 ] && [ "$n" -lt 15 ]
+  assert_true "long TMPDIR, newest lines kept: some excerpt lines dropped (got $n)" $?
+  assert_eq "| SDD-LAST-LINE" "$(printf '%s\n' "$R_OUT" | tail -n 2 | sed -n 1p)" \
+    "long TMPDIR, newest lines kept: last output line is the last excerpt line"
 }
 
 test_forged_lines() {
@@ -730,6 +772,7 @@ test_unwritable_tmpdir
 test_long_path_error_is_bounded
 test_valid_files
 test_relative_path_from_nested_dir
+test_repo_path_with_spaces
 test_a_and_b_pass
 test_one_a_fails
 test_several_a_failures

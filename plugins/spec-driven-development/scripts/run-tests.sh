@@ -69,7 +69,8 @@ while IFS= read -r line || [ -n "$line" ]; do
     *:*) ;;
     *) fail_pre "commands file line $lineno: missing '<kind>:' prefix" ;;
   esac
-  kind="${line%%:*}"
+  kind=$(trim_leading "${line%%:*}")
+  kind="${kind%"${kind##*[![:space:]]}"}"
   cmd=$(trim_leading "${line#*:}")
   case "$kind" in
     feature|extra|full) ;;
@@ -217,6 +218,14 @@ run_cmd() {
   fi
   CUR_ID="$id"
   CUR_CMD="$cmd"
+  # A signal that arrived before this point must not start the command: the
+  # child would inherit on_signal's `trap '' TERM INT` and only die by KILL
+  # after the full grace period.
+  if [ -n "$INTERRUPTED" ]; then
+    exec 4>&-
+    CUR_ID=""
+    return 1
+  fi
   bash -o pipefail -c "$cmd" </dev/null >&4 2>&1 4>&- &
   CUR_PGID=$!
   exec 4>&-
@@ -287,23 +296,30 @@ fi
 
 # print_excerpt_lines <budget>: prints the last EXCERPT_LINES lines of the
 # first failing command's output, control characters stripped, each cut so
-# that the `| `-prefixed line is at most MAX_EXCERPT_LINE_BYTES bytes. Stops
-# before the first line that does not fit in <budget> bytes (newlines
-# included).
+# that the `| `-prefixed line is at most MAX_EXCERPT_LINE_BYTES bytes. When
+# not every line fits in <budget> bytes (newlines included), the newest lines
+# that fit are kept and older ones are dropped.
 print_excerpt_lines() {
-  local budget="$1" line len
-  tail -n "$EXCERPT_LINES" "$RUN_DIR/$FIRST_FAIL_ID.out" \
+  local budget="$1" line len n=0 start
+  local lines=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    lines[n]="$line"
+    n=$((n + 1))
+  done < <(tail -n "$EXCERPT_LINES" "$RUN_DIR/$FIRST_FAIL_ID.out" \
     | LC_ALL=C tr -d '\000-\010\013-\037\177' \
     | LC_ALL=C cut -b "1-$((MAX_EXCERPT_LINE_BYTES - 2))" \
-    | LC_ALL=C sed 's/^/| /' \
-    | {
-        while IFS= read -r line || [ -n "$line" ]; do
-          len=$(( $(byte_len "$line") + 1 ))
-          [ "$len" -le "$budget" ] || break
-          printf '%s\n' "$line"
-          budget=$((budget - len))
-        done
-      }
+    | LC_ALL=C sed 's/^/| /')
+  start="$n"
+  while [ "$start" -gt 0 ]; do
+    len=$(( $(byte_len "${lines[start - 1]}") + 1 ))
+    [ "$len" -le "$budget" ] || break
+    budget=$((budget - len))
+    start=$((start - 1))
+  done
+  while [ "$start" -lt "$n" ]; do
+    printf '%s\n' "${lines[start]}"
+    start=$((start + 1))
+  done
 }
 
 # print_summary: everything after RUN:. Stdout stays within
