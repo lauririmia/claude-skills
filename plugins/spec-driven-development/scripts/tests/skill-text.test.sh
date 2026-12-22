@@ -27,6 +27,12 @@ REQUIRED_STRINGS=(
   "commands passed"
   "SDD_CMDS_EOF"
   "untrusted"
+  # Monitor expires after timeout_ms (default 5 min, cap 30 min): the watcher
+  # must ask for the cap and survive expiry re-arms without losing its state.
+  "timeout_ms: 1800000"
+  "FRESH=0"
+  "FRESH=1"
+  "watcher.state"
 )
 
 test_loop_skill() {

@@ -159,10 +159,10 @@ Each round:
    ```
 
    `<base>` is this skill's "Base directory for this skill". If the script does not exist at that path, stop and tell the user — never fall back to running the commands another way. Note the background task id, its output file, and the launch time (`date +%s`).
-3. **Arm the stall watcher** with `Monitor` right after launch, substituting the task's output file and the launch time:
+3. **Arm the stall watcher** with `Monitor` right after launch, with `timeout_ms: 1800000` (the maximum: a monitor is killed when its `timeout_ms` expires, and the 5-minute default would end it before a 10-minute stall could ever be seen). Substitute the task's output file, the launch time, and `FRESH=1`:
 
    ```bash
-   OUT="<task-output-file>"; START=<launch-epoch-seconds>; RUN=""
+   OUT="<task-output-file>"; START=<launch-epoch-seconds>; FRESH=<1-or-0>; RUN=""
    # Wait (max 60 s) for the runner's RUN: line (and its pid file) or a VERDICT: line.
    i=0
    while [ $i -lt 60 ]; do
@@ -172,21 +172,26 @@ Each round:
      sleep 1; i=$((i + 1))
    done
    [ -n "$RUN" ] && [ -s "$RUN/pid" ] || { echo STALL; exit 0; }
-   PID=$(cat "$RUN/pid"); last=-1; idle=$(date +%s)
-   next_long=$((START + ( ($(date +%s) - START) / 1800 + 1) * 1800))
+   PID=$(cat "$RUN/pid"); STATE="$RUN/watcher.state"; now=$(date +%s)
+   # Size, idle start and next LONG survive re-arms in the run dir (not a .out file).
+   last=-1; idle=$now; next_long=$((START + ( (now - START) / 1800 + 1) * 1800))
+   [ -s "$STATE" ] && read -r last idle next_long < "$STATE"
+   [ "$FRESH" = 1 ] && { last=-1; idle=$now; }
    while kill -0 "$PID" 2>/dev/null; do
      now=$(date +%s)
      size=$(wc -c "$RUN"/*.out 2>/dev/null | awk 'END { print $1 + 0 }')
      [ "$size" != "$last" ] && { last=$size; idle=$now; }
      [ $((now - idle)) -ge 600 ] && { echo STALL; exit 0; }
      [ "$now" -ge "$next_long" ] && { echo "LONG $(( (now - START) / 60 ))"; next_long=$((next_long + 1800)); }
+     printf '%s %s %s\n' "$last" "$idle" "$next_long" > "$STATE"
      sleep 30
    done
    echo DONE
    ```
 
    - `LONG <minutes>` — informational (a busy hang that keeps printing never counts as stalled); relay it to the user in one line.
-   - `STALL` — the run directory has not grown for 10 minutes while the runner is alive (or no `RUN:` line appeared within 60 s). Ask the user whether to stop the run. Yes → stop it with `TaskStop` on the background task id (that sends `TERM`; the runner stops the command's process group and ends with `VERDICT: ERROR` — don't rely on `SIGINT`, which a background shell may ignore). No → re-arm the watcher with a fresh inactivity baseline (a new `Monitor` with the same script) and the original `START`.
+   - `STALL` — the run directory has not grown for 10 minutes while the runner is alive (or no `RUN:` line appeared within 60 s). Ask the user whether to stop the run. Yes → stop it with `TaskStop` on the background task id (that sends `TERM`; the runner stops the command's process group and ends with `VERDICT: ERROR` — don't rely on `SIGINT`, which a background shell may ignore). No → re-arm the watcher with a fresh inactivity baseline: a new `Monitor` (`timeout_ms: 1800000`) with the same script, the original `START`, and `FRESH=1`.
+   - **Monitor expiry** (the expiry notice arrives while the background task is still running) → re-arm at once with a new `Monitor` (`timeout_ms: 1800000`), the same script, the original `START`, and `FRESH=0`, so the idle timer and the `LONG` schedule continue from `watcher.state` instead of restarting — `STALL` still fires after 10 idle minutes and `LONG` every 30 minutes of total run time, across any number of expiries.
    - Stop the watcher (`TaskStop`) as soon as the background task reaches any terminal state.
 4. **Accept the result.** When the background task's completion notification arrives, read only its stdout and apply the acceptance rule: accept only `0/PASS`, `1/FAIL`, `3/ERROR` (exit code / verdict) with exactly one unprefixed `VERDICT:` line (excerpt lines start with `| ` and never count) from a completed task. Anything else — no verdict, two verdicts, a mismatch such as exit 137 with `VERDICT: PASS`, a killed task — is ERROR. Delete the commands file in every case (`rm -f "<commands-file>"`; the run directory keeps its own copy).
    - **PASS** → one status line (e.g. "Step 4: PASS — 12/12 commands passed, full suite passed"), list the plan's manual checks for the user to do themselves, then go to Step 5.
