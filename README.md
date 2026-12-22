@@ -2,18 +2,7 @@
 
 Personal collection of Claude Code skills and plugins.
 
-## Structure
-
-```
-skills/       — standalone skills: single-purpose slash commands that don't warrant a full plugin
-plugins/      — multi-skill plugins grouped by domain
-docs/         — design docs, plans, session notes
-```
-
-### `skills/` vs `plugins/`
-
-A skill lives in `skills/` when it does one thing and has no natural siblings.
-A group of related skills becomes a plugin in `plugins/` with its own namespace and `plugin.json`.
+See [CLAUDE.md](CLAUDE.md) for the repository structure, conventions and how to run the tests.
 
 ## Skills
 
