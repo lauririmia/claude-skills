@@ -11,6 +11,7 @@ trap cleanup_test_root EXIT
 IMPLEMENT="$SKILLS_DIR/implement/SKILL.md"
 REVISE="$SKILLS_DIR/revise/SKILL.md"
 PLAN="$SKILLS_DIR/plan/SKILL.md"
+VERIFY="$SKILLS_DIR/verify/SKILL.md"
 
 # Strings both test-loop skills must contain (fixed-string match).
 REQUIRED_STRINGS=(
@@ -95,6 +96,21 @@ test_plan_override_9() {
   done
 }
 
+test_verify_loop_mode() {
+  local s
+  for s in "<plan-path> --loop" "SDD-LOOP-BASE:" "SDD-LOOP-ISSUE:" "SDD-LOOP-VERDICT:" \
+           "ERROR" "PLAN" "DOD" "P0" "P1" "P2" "P3" "percent-encoded" \
+           "skipped" "must not modify"; do
+    grep -qF -- "$s" "$VERIFY"
+    assert_true "verify/SKILL.md contains '$s'" $?
+  done
+  grep -qF -- "Loop mode" "$VERIFY"
+  assert_true "verify/SKILL.md has a Loop mode section" $?
+  # Manual-mode Step 7 wording must stay unchanged.
+  grep -qF -- 'The implementation is validated. Would you like `sdd:finalize` to merge and clean up?' "$VERIFY"
+  assert_true "verify/SKILL.md keeps the manual finalize-offer sentence" $?
+}
+
 test_loop_skill "$IMPLEMENT" "implement/SKILL.md"
 test_loop_skill "$REVISE" "revise/SKILL.md"
 test_revise_rereads_test_commands
@@ -103,5 +119,6 @@ test_revise_persists_resolved_test_commands
 test_plan_override_9
 test_implement_fix_stall_asks_user
 test_verification_nonzero_success_not_copied
+test_verify_loop_mode
 
 test_summary
