@@ -21,7 +21,7 @@ feature: <cmd>
 extra: <cmd>
 full: <cmd>
 ```
-Blank lines and lines starting with `#` are ignored. Validation before anything runs (ERROR on violation): exactly one `full:`; zero or more `feature:`/`extra:`; no other prefixes; no empty or whitespace-only command. Whitespace around the prefix and before the command is trimmed. Phase A runs `feature:` and `extra:` lines in file order; exact duplicate commands within Phase A run once (first occurrence kept). Deduplication never touches Phase B: `full:` always runs when eligible, even if a Phase A line is identical. A relative commands-file path is resolved before the script changes directory.
+Blank lines and lines starting with `#` are ignored. Validation before anything runs (ERROR on violation): exactly one `full:`; zero or more `feature:`/`extra:`; no other prefixes; no empty or whitespace-only command; no comment-only command (first non-whitespace character `#`, e.g. `full: # TODO`), since `bash -c` would exit 0 without running anything and yield a false PASS. Whitespace around the prefix and before the command is trimmed. Phase A runs `feature:` and `extra:` lines in file order; exact duplicate commands within Phase A run once (first occurrence kept). Deduplication never touches Phase B: `full:` always runs when eligible, even if a Phase A line is identical. A relative commands-file path is resolved before the script changes directory.
 
 **Working directory:** the script must be invoked from inside the target worktree; it resolves `git rev-parse --show-toplevel` from its current directory and `cd`s there. Outside a git repo → ERROR.
 
@@ -41,7 +41,7 @@ The umask is not changed for the test commands themselves; only the run director
 
 **Runner errors → ERROR:** invalid commands file, not a git repo, run directory cannot be created, a runner-observable write fails (creating or opening an `.out` file, appending to `results`, copying the commands file — checked at every such operation), child exit 126/127, `TERM`/`INT` received. The guarantee is limited to writes the runner performs or opens: a write the child performs into an already-open `.out` file and ignores (e.g. disk full mid-test, then the test exits 0) is not detected; that run can be PASS with an incomplete `.out` file (documented limitation).
 
-**Pre-execution errors.** When the error happens before the run directory exists (invalid or missing commands file, not a git repo, `mktemp` failure, a `TMPDIR` path containing a newline or longer than 512 bytes), stdout is only `ERROR: <reason, ≤ 200 bytes>` and `VERDICT: ERROR`, exit 3. Validation of the whole commands file completes before any command runs.
+**Pre-execution errors.** When the error happens before the run directory exists (invalid or missing commands file, including an empty or comment-only command, not a git repo, `mktemp` failure, a `TMPDIR` path containing a newline or longer than 512 bytes), stdout is only `ERROR: <reason, ≤ 200 bytes>` and `VERDICT: ERROR`, exit 3. Validation of the whole commands file completes before any command runs.
 
 **Runner stderr.** The runner redirects its own stderr (including job-control messages caused by `set -m`) into `<run dir>/runner.err`, or to `/dev/null` before the run directory exists, so only the structured stdout reaches the background task output.
 
@@ -104,7 +104,7 @@ The rule "never run tests inline" becomes "never read raw test output inline". B
 - A failing command printing `VERDICT: PASS` and a fake `RUN:` line → runner verdict still FAIL; the fake lines appear only prefixed with `| `.
 - Argument preservation: a command with quotes, spaces, `$VAR`, `$(...)` and a pipeline runs unchanged.
 - Repo discovery: nested directory and repo path with spaces work; outside a repo → exit 3.
-- Malformed commands file (no `full:`, two `full:`, unknown prefix, empty command, missing file) → exit 3, nothing executed.
+- Malformed commands file (no `full:`, two `full:`, unknown prefix, empty command, comment-only command such as `full: # TODO`, missing file) → exit 3, nothing executed.
 - Infrastructure: unwritable `TMPDIR` → exit 3; `results` made unwritable between two commands (e.g. replaced by a read-only file) → exit 3, never PASS; `TMPDIR` containing a newline → pre-execution ERROR; relative `TMPDIR` from a nested directory with `full: mktemp` → PASS (children get the exported absolute path).
 - Interrupt: `TERM` and `INT` during a command that has a child and a grandchild → exit 3, `VERDICT: ERROR`, both descendants gone; a child that ignores `TERM` is gone after the grace period.
 - Identical Phase A and `full:` command → Phase B still runs.
