@@ -91,7 +91,7 @@ test_plan_override_9() {
 
   local s
   for s in "single-line" "non-interactive" "manual checks" "exit 0" "! grep" \
-           "exactly one" "single line" "backtick-delimited" "continuation" "## Manual verification"; do
+           "exactly one" "single line" "backtick-delimited" "continuation" "## Manual verification" "exactly one command"; do
     printf '%s\n' "$block" | grep -qF -- "$s"
     assert_true "plan OVERRIDE 9 contains '$s'" $?
   done
