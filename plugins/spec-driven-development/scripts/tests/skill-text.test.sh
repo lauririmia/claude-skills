@@ -110,6 +110,13 @@ test_verify_loop_mode() {
   # Manual-mode Step 7 wording must stay unchanged.
   grep -qF -- 'The implementation is validated. Would you like `sdd:finalize` to merge and clean up?' "$VERIFY"
   assert_true "verify/SKILL.md keeps the manual finalize-offer sentence" $?
+  for s in "regardless of verdict" "PASS may carry only P3" "other line in the final message may start with" \
+           "single line in English" "UPPERCASE hex"; do
+    grep -qF -- "$s" "$VERIFY"
+    assert_true "verify/SKILL.md loop mode contains '$s'" $?
+  done
+  grep -qF -- "A PASS has no issue lines" "$VERIFY"
+  assert_false "verify/SKILL.md no longer says a PASS has no issue lines" $?
 }
 
 test_revise_loop_mode() {
@@ -122,6 +129,12 @@ test_revise_loop_mode() {
   done
   grep -qF -- "Loop mode" "$REVISE"
   assert_true "revise/SKILL.md has a Loop mode section" $?
+  for s in "other line in the final message may start with" "Step 3's test runner"; do
+    grep -qF -- "$s" "$REVISE"
+    assert_true "revise/SKILL.md loop mode contains '$s'" $?
+  done
+  grep -qF -- "Do not run any tests" "$REVISE"
+  assert_false "revise/SKILL.md loop mode no longer forbids all tests" $?
 }
 
 test_refine_skill() {

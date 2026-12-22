@@ -39,12 +39,13 @@ In loop mode:
   - In 2c the issue log's `## Verification` section is not touched: the script owns it, so this skill does not touch it. The `## What was built` update stays as in manual mode (and `## What's new in the app` only if user-facing behavior changed). The plan update and the regression command recorded in `## Test Commands` also stay.
   - Every blocking issue must end classified as exactly one of `FIXED` (REAL and fixed) or `NOT_REAL`.
   - If an investigation or a fix fails or cannot finish, the whole response becomes `SDD-LOOP-REVISED: ERROR <reason>` (see below).
-- **Steps 3 and 4 are replaced** by the disposition lines and the final line below. Do not run any tests (the script runs them), do not launch the test runner, and do not print the Step 4 report or the re-verify recommendation.
+- **Steps 3 and 4 are replaced** by the disposition lines and the final line below. Do not run Step 3's test runner or the full suite (the script runs them; fix subagents in Step 2a still run the regression test and Feature tests), and do not print the Step 4 report or the re-verify recommendation.
 - **No questions.** The skill is non-interactive: every point where it would ask the user (the plan path cannot be deduced, a test command is missing or ambiguous, any other ask-point) becomes a final `SDD-LOOP-REVISED: ERROR <reason>` line instead, with no question to the user.
 - **Marker lines.** The markers must be in the FINAL assistant message (the script reads only the last message), each on its own line starting at column 0, outside any code fence:
   1. One `SDD-LOOP-DISPOSITION: <n> FIXED|NOT_REAL <reason>` line per blocking issue, exactly one per ordinal, where `<n>` is the issue's ordinal from verify as a canonical decimal (no leading zeros). Never a disposition for a P3 issue or for an ordinal that is not blocking, and never two for the same ordinal. `<reason>` is a short, non-empty, single-line English sentence.
   2. `SDD-LOOP-REVISED: <fixed> <not_real> <total>` as the very last non-empty line of the message, exactly once, with nothing after it: `<fixed>` is the number of FIXED dispositions, `<not_real>` the number of NOT_REAL dispositions, `<total>` the number of blocking issues (so `<fixed> + <not_real> = <total>`), all canonical decimals with no leading zeros.
   3. Instead of the above, on any failure or ask-point: a single line `SDD-LOOP-REVISED: ERROR <reason>` (English, single line) as the very last non-empty line, with no `SDD-LOOP-REVISED: <fixed> ...` line.
+- **No other `SDD-LOOP-` lines.** No other line in the final message may start with `SDD-LOOP-`; when quoting a marker, indent it or put it in inline code (the script treats any column-0 `SDD-LOOP-` line that is not a valid marker as a protocol error).
 - **Language.** Dialogue stays in Romanian, but the `<reason>` text of every marker line is English.
 
 Example (final lines of the message):
