@@ -192,18 +192,51 @@ test_plan_path_accepted() {
   assert_eq "$real/docs/01-a-3-PLAN.md|docs/01-a-3-PLAN.md" "$C_OUT" "in-tree symlink resolved"
 }
 
+test_plan_path_dotdot_through_symlink() {
+  local r real
+  r=$(mk_loop_repo); real=$(cd "$r" && pwd -P)
+  mkdir -p "$r/docs/subdir"
+  cp "$r/docs/plan.md" "$r/docs/01-x-1-PLAN.md"
+  cp "$r/docs/plan.md" "$r/01-x-1-PLAN.md"
+  ln -s docs/subdir "$r/link"
+  run_fn "$r" show_plan link/../01-x-1-PLAN.md
+  if [ "$C_RC" = 0 ]; then
+    assert_eq "$real/docs/01-x-1-PLAN.md|docs/01-x-1-PLAN.md" "$C_OUT" "dotdot through dir symlink resolves physically"
+  else
+    assert_refused "dotdot through dir symlink refused"
+  fi
+}
+
+test_plan_symlink_target_trailing_newline() {
+  local r real
+  r=$(mk_loop_repo); real=$(cd "$r" && pwd -P)
+  cp "$r/docs/plan.md" "$r/docs/01-a-1-PLAN.md"
+  # The link target ends in a newline; its newline-free sibling exists.
+  ln -s $'01-a-1-PLAN.md\n' "$r/docs/02-b-1-PLAN.md"
+  run_fn "$r" show_plan docs/02-b-1-PLAN.md
+  assert_refused "symlink target with trailing newline"
+  assert_true "symlink target newline: reason" "$(printf '%s' "$C_ERR" | grep -q 'symlink target'; echo $?)"
+  # An ordinary in-tree symlink still resolves.
+  ln -s 01-a-1-PLAN.md "$r/docs/03-c-1-PLAN.md"
+  run_fn "$r" show_plan docs/03-c-1-PLAN.md
+  assert_eq 0 "$C_RC" "plain symlink after newline case: status"
+  assert_eq "$real/docs/01-a-1-PLAN.md|docs/01-a-1-PLAN.md" "$C_OUT" "plain symlink after newline case: resolved"
+}
+
 test_plan_path_refused() {
   local r outside
   r=$(mk_loop_repo)
   cp "$r/docs/plan.md" "$r/docs/01-a-3-PLAN.md"
-  cp "$r/docs/plan.md" "$r/docs/a b-1-PLAN.md"
-  cp "$r/docs/plan.md" "$r/docs/é-1-PLAN.md"
-  cp "$r/docs/plan.md" "$r/docs"'/a$b-1-PLAN.md'
-  cp "$r/docs/plan.md" "$r/docs/a;b-1-PLAN.md"
+  cp "$r/docs/plan.md" "$r/docs/01-a b-1-PLAN.md"
+  cp "$r/docs/plan.md" "$r/docs/01-é-1-PLAN.md"
+  cp "$r/docs/plan.md" "$r/docs"'/01-a$b-1-PLAN.md'
+  cp "$r/docs/plan.md" "$r/docs/01-a;b-1-PLAN.md"
   cp "$r/docs/plan.md" "$r/docs/x-PLAN.txt"
   cp "$r/docs/plan.md" "$r/docs/plain.md"
+  cp "$r/docs/plan.md" "$r/docs/notes-3-PLAN.md"
+  cp "$r/docs/plan.md" "$r/docs/01-3-PLAN.md"
   mkdir "$r/docs/02-d-1-PLAN.md"
-  outside="$TEST_ROOT/outside-1-PLAN.md"
+  outside="$TEST_ROOT/01-outside-1-PLAN.md"
   cp "$r/docs/plan.md" "$outside"
   mkdir -p "$TEST_ROOT/o"; cp "$r/docs/plan.md" "$TEST_ROOT/o/03-e-1-PLAN.md"
   ln -s "$TEST_ROOT/o/03-e-1-PLAN.md" "$r/docs/03-e-1-PLAN.md"
@@ -213,12 +246,14 @@ test_plan_path_refused() {
     run_fn "$r" show_plan "$arg"
     assert_refused "plan refused [$label]"
   done <<'CASES'
-whitespace|docs/a b-1-PLAN.md
-unicode|docs/é-1-PLAN.md
-dollar|docs/a$b-1-PLAN.md
-semicolon|docs/a;b-1-PLAN.md
+whitespace|docs/01-a b-1-PLAN.md
+unicode|docs/01-é-1-PLAN.md
+dollar|docs/01-a$b-1-PLAN.md
+semicolon|docs/01-a;b-1-PLAN.md
 wrong extension|docs/x-PLAN.txt
 wrong name|docs/plain.md
+non-numeric feature-id|docs/notes-3-PLAN.md
+empty slug|docs/01-3-PLAN.md
 directory|docs/02-d-1-PLAN.md
 missing|docs/09-m-1-PLAN.md
 symlink escaping|docs/03-e-1-PLAN.md
@@ -403,6 +438,8 @@ test_help_states_bypass_permissions
 test_sourcing_runs_nothing
 test_plan_path_accepted
 test_plan_path_refused
+test_plan_path_dotdot_through_symlink
+test_plan_symlink_target_trailing_newline
 test_resolve_review_base
 test_check_repo_state_ok
 test_check_repo_state_refused
@@ -502,6 +539,39 @@ test_finalize() {
   assert_eq 2 "$code" "unexpected exit: code 2"
 }
 test_lock
+test_lock_refusal_command_quotes_path() {
+  local sbx r lock cmd
+  sbx="$TEST_ROOT/quote.$$"
+  r="$sbx/a b;c\$d/repo"
+  mkdir -p "$r" "$sbx/a" "$sbx/b" "$sbx/a b"
+  : > "$sbx/a/keep"; : > "$sbx/b/keep"; : > "$sbx/a b/keep"
+  ( cd "$r" && git init -q . ) >/dev/null 2>&1
+  lock="$r/.git/sdd-verify-revise-loop.lock"
+  drive "$r" 'acquire_lock /x/plan-1-PLAN.md'
+  drive "$r" 'acquire_lock /y/plan-1-PLAN.md'
+  assert_eq 2 "$D_RC" "lock quoting: second acquire refused"
+  cmd=$(printf '%s\n' "$D_ERR" | sed -n 's/.*remove it with: \(rm -r .*\)$/\1/p')
+  assert_true "lock quoting: recovery command printed" "$([ -n "$cmd" ]; echo $?)"
+  ( cd "$sbx" && eval "$cmd" ) >/dev/null 2>&1
+  assert_true "lock quoting: command removes the lock dir" "$([ ! -e "$lock" ]; echo $?)"
+  assert_true "lock quoting: siblings untouched" "$([ -f "$sbx/a/keep" ] && [ -f "$sbx/b/keep" ] && [ -f "$sbx/a b/keep" ] && [ -d "$r/.git" ]; echo $?)"
+  rm -rf "$sbx"
+}
+test_lock_refusal_command_quotes_path
+test_acquire_lock_metadata_write_failure() {
+  local r lock f
+  r=$(mk_loop_repo); lock="$r/.git/sdd-verify-revise-loop.lock"
+  for f in pid started plan; do
+    # mkdir also pre-creates "$f" as a directory, so the metadata write to it fails
+    drive "$r" 'mkdir() { command mkdir "$@" && command mkdir "$1/'"$f"'"; }; acquire_lock /x/plan-1-PLAN.md; rc=$?; echo "rc=$rc lock=[$LOCK_DIR]"; exit $rc'
+    assert_eq 2 "$D_RC" "lock write failure ($f): status 2"
+    assert_eq "rc=2 lock=[]" "$D_OUT" "lock write failure ($f): LOCK_DIR cleared"
+    assert_true "lock write failure ($f): reason on stderr" "$([ -n "$D_ERR" ]; echo $?)"
+    assert_true "lock write failure ($f): lock dir removed" "$([ ! -e "$lock" ]; echo $?)"
+  done
+}
+test_acquire_lock_metadata_write_failure
+
 test_tmp_and_run_id
 test_finalize
 
@@ -777,7 +847,7 @@ GOODPLAN='# P
 
 ## Test Commands
 
-- **Feature tests:** `bash a.sh` and `bash b.sh`
+- **Feature tests:** `bash a.sh`, `bash b.sh`
 - **Full suite:** `bash all.sh`
 
 ## Other
@@ -820,6 +890,65 @@ bash b.sh" "$X_FEATURE" "good: two feature segments"
   assert_eq 0 "$X_RC" "meta: status"
   assert_eq 'a | b && c "d" '"'"'e'"'"' $HOME
 echo $(id)' "$X_FEATURE" "meta: feature commands byte for byte"
+}
+test_extract_label_separator() {
+  local T; T=$(printf '\t')
+  xtc "$(mkplan ls1.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`y\`
+- **Full suite:**${T}\`echo two\`
+")"; assert_eq 2 "$X_RC" "duplicate Full suite with TAB separator"
+  xtc "$(mkplan ls2.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Feature tests:**${T}\`x2\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "duplicate Feature tests with TAB separator"
+  xtc "$(mkplan ls3.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`y\`
+- **Full suite:**\`y2\`
+")"; assert_eq 2 "$X_RC" "duplicate Full suite, label directly followed by a backtick"
+  xtc "$(mkplan ls4.md "## Test Commands
+- **Feature tests:**\`x\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "sole Feature tests label without a space is rejected"
+  xtc "$(mkplan ls5.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:**${T}\`y\`
+")"; assert_eq 2 "$X_RC" "sole Full suite label with TAB is rejected"
+}
+test_extract_rejects_incomplete_annotation() {
+  _ann_plan() { mkplan "ann$1.md" "## Test Commands
+- **Feature tests:** $2
+- **Full suite:** \`y\`
+"; }
+  xtc "$(_ann_plan 1 '`npm test` (unit tests)')"
+  assert_eq 0 "$X_RC" "annotation: one complete note accepted"
+  assert_eq "npm test" "$X_FEATURE" "annotation: command kept"
+  xtc "$(_ann_plan 2 '`a`, `b` (both unit)')"
+  assert_eq 0 "$X_RC" "annotation: note after second command accepted"
+  assert_eq "a
+b" "$X_FEATURE" "annotation: both commands kept"
+  xtc "$(_ann_plan 3 '`npm test` (unit tests) && npm run integration')"
+  assert_eq 2 "$X_RC" "annotation: note followed by && other rejected"
+  xtc "$(_ann_plan 4 '`npm test` (unclosed')"
+  assert_eq 2 "$X_RC" "annotation: unclosed note rejected"
+  xtc "$(_ann_plan 5 '`a`, `b` (note) trailing')"
+  assert_eq 2 "$X_RC" "annotation: text after note on second command rejected"
+  xtc "$(_ann_plan 6 '`a` (one) (two)')"
+  assert_eq 2 "$X_RC" "annotation: two parenthesized groups rejected (exactly one note)"
+  xtc "$(_ann_plan 11 '`a` (note) && b (x)')"
+  assert_eq 2 "$X_RC" "annotation: note && other (x) rejected"
+  xtc "$(_ann_plan 12 '`a` (note) ; b (x)')"
+  assert_eq 2 "$X_RC" "annotation: note ; other (x) rejected"
+  xtc "$(_ann_plan 7 '`a` (note) ; b')"
+  assert_eq 2 "$X_RC" "annotation: note followed by ; other rejected"
+  xtc "$(_ann_plan 8 '`a` note)')"
+  assert_eq 2 "$X_RC" "annotation: no opening paren rejected"
+  xtc "$(_ann_plan 10 '`a` (note).')"
+  assert_eq 0 "$X_RC" "annotation: note with a final period accepted"
+  xtc "$(_ann_plan 9 '`a` (note) `b`')"
+  assert_eq 2 "$X_RC" "annotation: note between commands rejected"
 }
 test_extract_malformed() {
   local base='- **Feature tests:** `x`
@@ -898,6 +1027,39 @@ $base")"; assert_eq 2 "$X_RC" "duplicated section"
 - **Feature tests:** \`cat < in > out\`
 - **Full suite:** \`y\`
 ")"; assert_eq 0 "$X_RC" "redirects are not placeholders"
+  # R24: trailing text, junk between segments and column-0 continuation lines
+  xtc "$(mkplan r24a.md "## Test Commands
+- **Feature tests:** \`echo one\` \\
+\`echo two\`
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "r24: trailing backslash + column-0 command line"
+  assert_eq "" "$X_FEATURE" "r24: nothing extracted from continued entry"
+  xtc "$(mkplan r24b.md "## Test Commands
+- **Feature tests:** \`x\` trailing junk
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "r24: junk after last Feature segment"
+  xtc "$(mkplan r24c.md "## Test Commands
+- **Feature tests:** \`x\`
+- **Full suite:** \`y\` \\
+")"; assert_eq 2 "$X_RC" "r24: trailing backslash after Full segment"
+  xtc "$(mkplan r24d.md "## Test Commands
+- **Feature tests:** \`x\` junk \`y\`
+- **Full suite:** \`z\`
+")"; assert_eq 2 "$X_RC" "r24: junk between segments"
+  xtc "$(mkplan r24e.md "## Test Commands
+- **Feature tests:** \`x\`
+column zero text
+- **Full suite:** \`y\`
+")"; assert_eq 2 "$X_RC" "r24: column-0 continuation line"
+  xtc "$(mkplan r24f.md "## Test Commands
+- **Feature tests:** \`x\`, \`y\` ,  \`z\`
+
+Some prose after a blank line.
+- **Full suite:** \`w\`
+")"; assert_eq 0 "$X_RC" "r24: comma separated segments and prose after blank line pass"
+  assert_eq "x
+y
+z" "$X_FEATURE" "r24: comma separated segments extracted"
   xtc "$TEST_ROOT/plans/m1.md"
   assert_true "invalid: error names the problem" "$(printf '%s' "$X_ERR" | grep -q 'Test Commands'; echo $?)"
 }
@@ -935,6 +1097,53 @@ text
 ')
   assert_eq "no manual verification section in the plan" "$(extract_manual_checks "$p")" "manual: similar heading is not matched"
   assert_true "manual: real plan" "$(extract_manual_checks "$TESTS_DIR/../../../../docs/01-test-runner-script-3-PLAN.md" | grep -q 'throwaway repo'; echo $?)"
+  p=$(mkplan mc6.md '# P
+
+```markdown
+## Manual verification
+Fake check.
+```
+
+## Manual verification
+
+Real check.
+')
+  out=$(extract_manual_checks "$p")
+  assert_true "manual: fenced example before real section ignored (real kept)" "$(printf '%s\n' "$out" | grep -qx 'Real check.'; echo $?)"
+  assert_false "manual: fenced example heading content not returned" "$(printf '%s\n' "$out" | grep -q 'Fake check'; echo $?)"
+  p=$(mkplan mc7.md '## Manual verification
+
+Check X.
+
+```
+## not a heading
+Check Y.
+```
+
+Check Z.
+
+## Next
+
+Not this.
+')
+  out=$(extract_manual_checks "$p")
+  assert_true "manual: fenced heading keeps fenced line" "$(printf '%s\n' "$out" | grep -qx '## not a heading'; echo $?)"
+  assert_true "manual: fenced heading keeps line after fence" "$(printf '%s\n' "$out" | grep -qx 'Check Z.'; echo $?)"
+  assert_false "manual: fenced heading still stops at real next" "$(printf '%s\n' "$out" | grep -q 'Not this'; echo $?)"
+  p=$(mkplan mc8.md '## Manual verification
+
+~~~
+## not a heading
+~~~
+
+Check W.
+
+## Next
+x
+')
+  out=$(extract_manual_checks "$p")
+  assert_true "manual: tilde fence keeps fenced line" "$(printf '%s\n' "$out" | grep -qx '## not a heading'; echo $?)"
+  assert_true "manual: tilde fence keeps later line" "$(printf '%s\n' "$out" | grep -qx 'Check W.'; echo $?)"
 }
 test_write_commands_file() {
   local out="$TEST_ROOT/cmds.txt"
@@ -945,6 +1154,33 @@ test_write_commands_file() {
   assert_eq 'feature: a | b && c "d" '"'"'e'"'"' $HOME
 feature: second
 full: make all; echo "$X"' "$(cat "$out")" "commands file: feature then full, byte for byte"
+}
+test_write_commands_file_fails_closed() {
+  local out="$TEST_ROOT/cmds-fc.txt" rc src
+  FULL_CMD='make all'
+  rm -f "$out"; ACCEPTED_FEATURE_FILE="$TEST_ROOT/no-such-feature-file"
+  write_commands_file "$out" 2>"$TEST_ROOT/wcf.err"; rc=$?
+  assert_eq 2 "$rc" "commands file: missing Feature source returns 2"
+  assert_true "commands file: missing source explains on stderr" "$([ -s "$TEST_ROOT/wcf.err" ]; echo $?)"
+  assert_true "commands file: missing source leaves no usable file" "$([ ! -s "$out" ]; echo $?)"
+  # a directory is unreadable as a file even for root
+  src="$TEST_ROOT/feature-dir"; mkdir -p "$src"
+  rm -f "$out"; ACCEPTED_FEATURE_FILE="$src"
+  write_commands_file "$out" 2>/dev/null; rc=$?
+  assert_eq 2 "$rc" "commands file: directory Feature source returns 2"
+  assert_true "commands file: directory source leaves no usable file" "$([ ! -s "$out" ]; echo $?)"
+  ACCEPTED_FEATURE_FILE=""
+}
+test_extract_write_failure_fails_closed() {
+  local p rc
+  p=$(mkplan wf.md "$GOODPLAN")
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/xtmp.XXXXXX")
+  # the Feature file becomes /dev/full, so every write to it fails
+  ( mktemp() { printf '/dev/full\n'; }
+    extract_test_commands "$p" 2>"$TEST_ROOT/xwf.err" >/dev/null )
+  rc=$?
+  assert_eq 2 "$rc" "extract: failed Feature write returns 2"
+  assert_true "extract: failed write explains on stderr" "$([ -s "$TEST_ROOT/xwf.err" ]; echo $?)"
 }
 
 # fake runner: prints $FAKE_RUNNER_OUT (a file), exits $FAKE_RUNNER_RC.
@@ -1131,6 +1367,23 @@ test_manifest_bad_types() {
   mf "$d" "$TEST_ROOT/m1" 2>/dev/null; rc=$?
   assert_eq 2 "$rc" "dirty submodule -> 2"
 }
+test_manifest_tracked_file_replaced_by_dir() {
+  local d rc hp hc
+  d=$(mk_mrepo)
+  mkdir -p "$d/src"; printf 'p\n' > "$d/src/parser"
+  git -C "$d" add src/parser; git -C "$d" commit -q -m parser
+  mf "$d" "$TEST_ROOT/m1"
+  rm "$d/src/parser"; mkdir "$d/src/parser"; printf 'x\n' > "$d/src/parser/index.js"
+  mf "$d" "$TEST_ROOT/m2" 2>/dev/null; rc=$?
+  assert_eq 0 "$rc" "file replaced by dir: manifest ok"
+  hp=$(_vrl_hex "src/parser"); hc=$(_vrl_hex "src/parser/index.js")
+  grep -qx "W $hp -" "$TEST_ROOT/m2"
+  assert_true "file replaced by dir: deletion recorded" "$?"
+  grep -q "^W $hc f " "$TEST_ROOT/m2"
+  assert_true "file replaced by dir: child recorded as file" "$?"
+  cmp -s "$TEST_ROOT/m1" "$TEST_ROOT/m2"
+  assert_eq 1 "$?" "file replaced by dir: manifest differs from before"
+}
 test_manifest_changed_paths() {
   local d head out
   d=$(mk_mrepo)
@@ -1174,6 +1427,10 @@ test_manifest_transition() {
   assert_eq 0 "$TR_RC" "transition: git add -N accepted"
   transition_case "echo n > new.txt; echo m > two.txt" "git add -N new.txt two.txt"
   assert_eq 0 "$TR_RC" "transition: several -N accepted"
+  transition_case "echo n > aaaaaaaaa; echo m > aaaaaaaab" "git add -N aaaaaaaaa aaaaaaaab"
+  assert_eq 0 "$TR_RC" "transition: -N of digit-only-hex names accepted"
+  transition_case "echo n > aaaaaaaaa; echo m > aaaaaaaab" "git add -N aaaaaaaaa aaaaaaaab; echo more >> aaaaaaaab"
+  assert_eq 1 "$TR_RC" "transition: content change to digit-only-hex name rejected"
   transition_case ": > empty.txt" "git add -N empty.txt"
   assert_eq 0 "$TR_RC" "transition: -N of an empty file accepted"
   transition_case ": > empty.txt" "git add empty.txt"
@@ -1206,6 +1463,73 @@ test_manifest_transition() {
   assert_eq 0 "$TR_RC" "transition: unstaged move then -N accepted (status.renames=true)"
   transition_case "git config status.renames true; mv a.txt moved.txt" "git add -N moved.txt; echo x >> moved.txt"
   assert_eq 1 "$TR_RC" "transition: content change after moved -N rejected"
+}
+# A tooling failure in the comparison pipeline must fail closed: with grep shadowed by
+# a stub that exits 2 and writes nothing, a pair that really differs is rejected.
+test_manifest_transition_tool_failure() {
+  local d sd oldpath rc
+  d=$(mk_mrepo)
+  mf "$d" "$TEST_ROOT/m1"
+  echo more >> "$d/a.txt"
+  mf "$d" "$TEST_ROOT/m2"
+  sd="$TEST_ROOT/grepstub"
+  mkdir -p "$sd"
+  printf '#!/bin/sh\nexit 2\n' > "$sd/grep"
+  chmod +x "$sd/grep"
+  oldpath="$PATH"
+  PATH="$sd:$PATH"
+  manifest_verify_transition "$TEST_ROOT/m1" "$TEST_ROOT/m2"
+  rc=$?
+  PATH="$oldpath"
+  assert_eq 1 "$rc" "transition: grep failure on a changed pair rejected"
+  transition_case "echo n > new.txt" "git add -N new.txt"
+  assert_eq 0 "$TR_RC" "transition: legitimate -N still accepted with real grep"
+}
+# R32: Markdown code fences are skipped for section and entry recognition.
+test_extract_ignores_fenced_examples() {
+  local bt='`' fence
+  for fence in "$bt$bt$bt" '~~~' "$bt$bt$bt$bt" "  $bt$bt$bt"; do
+    # (1) fenced example plus a real section: accepted, real commands used
+    xtc "$(mkplan fe1.md "# P
+Example of the format:
+${fence}markdown
+## Test Commands
+- **Feature tests:** \`fake-f\`
+- **Full suite:** \`fake-u\`
+${fence}
+
+## Test Commands
+- **Feature tests:** \`real-f\`
+- **Full suite:** \`real-u\`
+")"
+    assert_eq 0 "$X_RC" "fence '$fence': example + real section accepted"
+    assert_eq "real-f" "$X_FEATURE" "fence '$fence': real Feature command used"
+    assert_eq "real-u" "$X_FULL" "fence '$fence': real Full command used"
+    # (2) fenced example as the only section: treated as missing
+    xtc "$(mkplan fe2.md "# P
+${fence}
+## Test Commands
+- **Feature tests:** \`fake-f\`
+- **Full suite:** \`fake-u\`
+${fence}
+")"
+    assert_eq 2 "$X_RC" "fence '$fence': fenced-only section rejected"
+    case "$X_ERR" in *"no ## Test Commands section"*) assert_eq ok ok "fence '$fence': reported as missing" ;; *) assert_eq "no ## Test Commands section" "$X_ERR" "fence '$fence': reported as missing" ;; esac
+  done
+  # entries inside a fence within the real section are ignored; a shorter or
+  # other-char line does not close the fence
+  xtc "$(mkplan fe3.md "## Test Commands
+- **Feature tests:** \`real-f\`
+~~~
+- **Feature tests:** \`fake-f\`
+$bt$bt$bt
+- **Full suite:** \`fake-u\`
+~~~
+- **Full suite:** \`real-u\`
+")"
+  assert_eq 0 "$X_RC" "fence: entries inside a fence in the real section ignored"
+  assert_eq "real-f" "$X_FEATURE" "fence: in-section Feature from outside the fence"
+  assert_eq "real-u" "$X_FULL" "fence: in-section Full from outside the fence"
 }
 # extract_test_commands resets its outputs at entry; the gate's runner reads /dev/null.
 test_extract_resets_outputs() {
@@ -1354,7 +1678,7 @@ test_postconditions() {
   assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: branch switched -> 2 revise"
   pc_case runner "" "git checkout -q --detach"
   assert_eq "2 tests" "$PC_RC $PC_PHASE" "postcondition: detached HEAD -> 2 tests"
-  pc_case revise "" "echo x >> docs/plan.md; git commit -q -am more"
+  pc_case revise "" "printf '\nx\n' >> docs/plan.md; git commit -q -am more"
   assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: new commit on the branch allowed"
   pc_case revise "" 'git update-ref refs/heads/main "$(git commit-tree -p main -m moved "main^{tree}")"'
   assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: base branch moved -> 2 revise"
@@ -1423,14 +1747,21 @@ test_run_tests_gate_time_unit
 test_manifest_basic
 test_manifest_filenames
 test_manifest_bad_types
+test_manifest_tracked_file_replaced_by_dir
 test_manifest_changed_paths
 test_manifest_transition
+test_manifest_transition_tool_failure
 test_extract_resets_outputs
+test_extract_ignores_fenced_examples
 test_extract_real_plan
 test_extract_ok_variants
 test_extract_malformed
+test_extract_rejects_incomplete_annotation
+test_extract_label_separator
 test_extract_manual_checks
 test_write_commands_file
+test_write_commands_file_fails_closed
+test_extract_write_failure_fails_closed
 test_run_tests_gate
 test_run_tests_gate_real_runner
 
@@ -1629,6 +1960,18 @@ P1 b" "$s" "key set: blocking only, sorted, unique"
   assert_eq "none" "$(repeat_of "$TEST_ROOT/cur.set" 4)" "repeat_of: prefix is not equal"
   : > "$f"
   assert_eq "" "$(blocking_key_set "$f")" "key set: empty"
+  # R20: keys differing only in %XX hex case compare equal.
+  local fu="$TEST_ROOT/rep.upper" fl="$TEST_ROOT/rep.lower" fm="$TEST_ROOT/rep.mixed"
+  printf '1 P1 src/caf%%C3%%A9.ts t\n' > "$fu"
+  printf '1 P1 src/caf%%c3%%a9.ts t\n' > "$fl"
+  printf '1 P1 src/caf%%c3%%A9.ts t\n' > "$fm"
+  assert_eq "$(blocking_key_set "$fu")" "$(blocking_key_set "$fl")" "key set: escape hex case is canonical"
+  assert_eq "P1 src/caf%C3%A9.ts" "$(blocking_key_set "$fm")" "key set: mixed-case escape collapses"
+  printf '%s\n' "$(blocking_key_set "$fu")" > "$TMP_DIR/keyset.1"
+  blocking_key_set "$fl" > "$TEST_ROOT/cur.set"
+  assert_eq "1" "$(repeat_of "$TEST_ROOT/cur.set" 2)" "repeat_of: keys differing only in hex case repeat"
+  printf '1 P1 src/abc.ts t\n' > "$fu"
+  assert_eq "P1 src/abc.ts" "$(blocking_key_set "$fu")" "key set: non-escape lowercase letters untouched"
 }
 
 # vr <text>: validate_revise_response against $TEST_ROOT/vr.blocking.
@@ -1897,6 +2240,28 @@ test_e2e_tests_modify_repo() {
   e2e_stop "e2e tests modify repo" "tests modified the repository"
 }
 
+# A tracked file changed between the verify postcondition and the gate snapshot must
+# not be accepted as reviewed code. A wrapper overrides decide_blocking (called after
+# the postconditions, before the gate) to edit a tracked file.
+test_e2e_gate_baseline_differs_from_verified() {
+  local wrap save
+  e2e_setup
+  wrap="$E_FAKE/wrap.sh"
+  {
+    printf '. "%s"\n' "$SCRIPT"
+    printf 'eval "$(declare -f decide_blocking | sed "1s/^decide_blocking/_orig_decide_blocking/")"\n'
+    printf 'decide_blocking() { _orig_decide_blocking "$@" || return $?; echo drift >> docs/plan.md; }\n'
+    printf 'main "$@"\nexit $?\n'
+  } > "$wrap"
+  fake_out 1 "$(v_pass)"
+  save="$SCRIPT"; SCRIPT="$wrap"
+  e2e_run
+  SCRIPT="$save"
+  assert_eq 2 "$E_RC" "e2e gate baseline drift: exit 2"
+  assert_eq 1 "$E_CALLS" "e2e gate baseline drift: only the verify call"
+  e2e_stop "e2e gate baseline drift" "the repository changed between verify and the final test gate"
+}
+
 test_e2e_verify_errors() {
   e2e_setup
   fake_out 1 "$(v_pass)" 3
@@ -1995,6 +2360,7 @@ test_e2e_no_progress
 test_e2e_tests_fail_after_revise
 test_e2e_final_gate_fail
 test_e2e_tests_modify_repo
+test_e2e_gate_baseline_differs_from_verified
 test_e2e_verify_errors
 test_e2e_timeouts
 test_e2e_feature_commands
@@ -2111,6 +2477,51 @@ test_update_issue_log_heading_count() {
   assert_eq 2 "$R2_RC" "update_issue_log: mid-write failure -> 2"
   assert_true "update_issue_log: mid-write failure -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
   assert_eq "01-x-1-ISSUE-2-LOG.md 01-x-3-PLAN-2.md plan.md " "$(ls "$r/docs" | sort | tr '\n' ' ')" "update_issue_log: no temp file after mid-write failure"
+}
+
+test_update_issue_log_fenced_headings() {
+  local r log f
+  r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"
+  for f in '```' '~~~'; do
+    # a fenced example plus the real section: only the real section is replaced
+    printf '# L\n\n## What was built\n\nExample:\n\n%s\n## Verification\n\nstale example\n\n## Notes\n%s\n\n## Verification\n\nNot yet verified\n\n## Notes\n\nend\n' "$f" "$f" > "$log"
+    cp "$log" "$r/orig"
+    rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+    assert_eq 0 "$R2_RC" "update_issue_log fenced $f: example + real section -> ok"
+    assert_true "update_issue_log fenced $f: example kept byte for byte" "$(head -n 11 "$log" | cmp -s - <(head -n 11 "$r/orig"); echo $?)"
+    assert_true "update_issue_log fenced $f: stale example text kept" "$(grep -q '^stale example$' "$log"; echo $?)"
+    assert_false "update_issue_log fenced $f: real section replaced" "$(grep -q 'Not yet verified' "$log"; echo $?)"
+    assert_true "update_issue_log fenced $f: tail kept" "$(tail -n 3 "$log" | cmp -s - <(tail -n 3 "$r/orig"); echo $?)"
+    assert_eq 2 "$(grep -c '^## Verification' "$log")" "update_issue_log fenced $f: example and real heading present"
+    # only a fenced heading: fails closed
+    printf '# L\n\n%s\n## Verification\n\nx\n%s\n\n## Notes\n\nend\n' "$f" "$f" > "$log"; cp "$log" "$r/orig"
+    rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+    assert_eq 2 "$R2_RC" "update_issue_log fenced $f: only fenced heading -> 2"
+    assert_true "update_issue_log fenced $f: only fenced heading -> untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
+    # a fenced "## Notes" inside the real section does not end it
+    printf '# L\n\n## Verification\n\nold status\n\n%s\n## Notes\nfenced stale\n%s\n\nmore stale\n\n## Notes\n\nend\n' "$f" "$f" > "$log"
+    rrun "$r" "$IL_VARS"' FIN_CODE=0; update_issue_log "$REPO_ROOT/docs/01-x-1-ISSUE-2-LOG.md"'
+    assert_eq 0 "$R2_RC" "update_issue_log fenced $f: fenced Notes in section -> ok"
+    assert_false "update_issue_log fenced $f: no stale lines (fenced)" "$(grep -q 'fenced stale' "$log"; echo $?)"
+    assert_false "update_issue_log fenced $f: no stale lines (after fence)" "$(grep -q 'more stale' "$log"; echo $?)"
+    assert_false "update_issue_log fenced $f: no stale lines (old status)" "$(grep -q 'old status' "$log"; echo $?)"
+    assert_eq "## Notes" "$(grep '^## Notes' "$log" | tail -n 1)" "update_issue_log fenced $f: real Notes kept"
+    assert_eq "end" "$(tail -n 1 "$log")" "update_issue_log fenced $f: tail kept"
+  done
+}
+
+test_count_headings_fenced() {
+  local r
+  r=$(mk_loop_repo)
+  printf '## Verification\n```\n## Verification\n```\n~~~~\n## Verification\n~~~\n## Verification\n~~~~\n  ```md\n## Verification\n  ```\n```a`b\n## Verification\n' > "$r/f.md"
+  rrun "$r" '_vrl_count_headings "$REPO_ROOT/f.md"'
+  assert_eq 2 "$R2_OUT" "_vrl_count_headings: fenced headings ignored (info string with backtick is no fence)"
+  printf '# L\n```\n## Verification\n```\n' > "$r/f.md"
+  rrun "$r" '_vrl_count_headings "$REPO_ROOT/f.md"'
+  assert_eq 0 "$R2_OUT" "_vrl_count_headings: only fenced heading -> 0"
+  printf '~~~\n## Verification\n```\n## Verification\n~~~\n## Verification\n' > "$r/f.md"
+  rrun "$r" '_vrl_count_headings "$REPO_ROOT/f.md"'
+  assert_eq 1 "$R2_OUT" "_vrl_count_headings: ~~~ fence not closed by backticks"
 }
 
 test_render_verification() {
@@ -2281,6 +2692,24 @@ b
 }
 
 
+test_e2e_issue_log_symlink_rejected() {
+  local tgt before
+  il_e2e_setup
+  tgt="$E_REPO/docs/real-log.txt"
+  mv "$E_LOGFILE" "$tgt"
+  ln -s real-log.txt "$E_LOGFILE"
+  ( cd "$E_REPO" && git add -A && git commit -q -m symlink ) >/dev/null 2>&1
+  before=$(cksum < "$tgt")
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e symlinked log: exit 2"
+  assert_true "e2e symlinked log: still a symlink" "$([ -L "$E_LOGFILE" ]; echo $?)"
+  assert_eq "$before" "$(cksum < "$tgt")" "e2e symlinked log: target untouched"
+  assert_true "e2e symlinked log: target content" "$(cmp -s "$E_FAKE/log.orig" "$tgt"; echo $?)"
+  e2e_has "e2e symlinked log: phase" "issue-log"
+  e2e_has "e2e symlinked log: status" "issue log: failed"
+}
+
 # Dismissed issues of an earlier iteration still appear when the run later stops with exit 1.
 test_e2e_issue_log_dismissed_across_iterations() {
   il_e2e_setup
@@ -2331,17 +2760,59 @@ test_finalize_interrupt_after_commit() {
   assert_true "finalize: interrupt after commit: log updated noted" "$(grep -q 'issue log: updated' "$r/$RNAME"; echo $?)"
 }
 
+# A signal (the TERM trap calls finalize) before the commit point (the rename) keeps the log unchanged.
+test_issue_log_signal_before_commit_keeps_log() {
+  local r log
+  r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/dirty.lst"
+  cp "$log" "$r/orig"
+  rrun "$r" "$HDR $IL_VARS"' ensure_report_ignored; report_run_header; RUN_ID=r1; install_traps
+    chmod() { finalize 143 "terminated (TERM)" tests; command chmod "$@"; }
+    finalize 0 "done" tests'
+  assert_eq 143 "$R2_RC" "finalize: interrupt before commit -> 143"
+  assert_eq "SDD-LOOP-EXIT: r1 143" "$R2_OUT" "finalize: interrupt before commit -> EXIT 143"
+  assert_true "finalize: interrupt before commit: log untouched" "$(cmp -s "$r/orig" "$log"; echo $?)"
+  assert_true "finalize: interrupt before commit: issue log unchanged noted" "$(grep -q 'issue log: unchanged' "$r/$RNAME"; echo $?)"
+  assert_eq "" "$(ls "$r/docs" | grep -i 'tmp' | tr '\n' ' ')" "finalize: interrupt before commit: no temp file left"
+}
+
+# A signal during record_stop or cleanup_resources (after FIN_PENDING was last read) in a run
+# that would exit 0 must still turn the exit code into 130/143; one EXIT line only.
+test_finalize_signal_during_stop_record() {
+  local r sig code
+  r=$(mk_loop_repo)
+  for sig in TERM INT; do
+    code=143; [ "$sig" = INT ] && code=130
+    drive "$r" 'RUN_ID=rs1; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps
+      eval "_orig_$(declare -f record_stop)"
+      record_stop() { _orig_record_stop "$@"; local rc=$?; kill -'"$sig"' $$; return $rc; }
+      finalize 0 done verify'
+    assert_eq "$code" "$D_RC" "finalize: $sig during record_stop -> $code"
+    assert_eq "SDD-LOOP-EXIT: rs1 $code" "$D_OUT" "finalize: $sig during record_stop -> one EXIT $code"
+    drive "$r" 'RUN_ID=rs2; acquire_lock /p-1-PLAN.md; setup_tmp; install_traps
+      eval "_orig_$(declare -f cleanup_resources)"
+      cleanup_resources() { _orig_cleanup_resources "$@"; [ -z "${SDD_LOOP_FINALIZING:-}" ] || kill -'"$sig"' $$; }
+      finalize 0 done verify'
+    assert_eq "$code" "$D_RC" "finalize: $sig during cleanup_resources -> $code"
+    assert_eq "SDD-LOOP-EXIT: rs2 $code" "$D_OUT" "finalize: $sig during cleanup_resources -> one EXIT $code"
+  done
+}
+
 test_find_issue_log
 test_update_issue_log_preserves
 test_update_issue_log_heading_count
+test_update_issue_log_fenced_headings
+test_count_headings_fenced
 test_render_verification
 test_e2e_issue_log_success
 test_e2e_issue_log_discrepancies
 test_e2e_issue_log_untouched_cases
+test_e2e_issue_log_symlink_rejected
 test_e2e_issue_log_dismissed_across_iterations
 test_cleanup_removes_issue_log_tmp
 test_finalize_record_failure_after_commit
 test_finalize_interrupt_after_commit
+test_issue_log_signal_before_commit_keeps_log
+test_finalize_signal_during_stop_record
 
 # ---- Task 12: interruption ---------------------------------------------------------
 
@@ -2681,6 +3152,43 @@ test_unverified_paths_post_revise_tests
 test_unverified_paths_next_verify
 test_unverified_paths_fallback
 
+test_unverified_note_kept_on_contradictory_verify() {
+  local shape
+  for shape in pass_blocking revise_no_issue; do
+    e2e_setup
+    fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+    fake_hook 2 'echo r > one.txt'
+    fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+    if [ "$shape" = pass_blocking ]; then
+      fake_out 3 "$(printf 'review text\nSDD-LOOP-BASE: %s\nSDD-LOOP-ISSUE: 1 P1 src/a.sh a bug\nSDD-LOOP-VERDICT: PASS\n' "$E_BASE")"
+    else
+      fake_out 3 "$(v_revise '')"
+    fi
+    e2e_run
+    assert_eq 2 "$E_RC" "contradictory verify $shape: exit 2"
+    e2e_has "contradictory verify $shape: unverified note" "changes since revise 1 started are unverified"
+    e2e_has_path "contradictory verify $shape: revise path listed" "one.txt"
+  done
+}
+test_unverified_note_kept_on_contradictory_verify
+
+test_changed_path_with_newline_one_entry() {
+  # A changed file whose name contains a newline (and a backslash) must render as ONE
+  # escaped entry (\n, \\) in the iteration report and the unverified-changes report.
+  local nl
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 'echo r > "$(printf "a\nb.txt")"; echo r > "$(printf "c\\\\d.txt")"'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_revise '')"
+  e2e_run
+  nl=$(printf '%s\n' "$E_REPORT" | grep -cF -- 'a\nb.txt')
+  assert_true "newline path: escaped as one entry in the report" "$([ "$nl" -ge 1 ]; echo $?)"
+  assert_true "newline path: no split fragment line 'b.txt'" "$(printf '%s\n' "$E_REPORT" | grep -qE '^(  - |- Unverified changed path: )`?b\.txt`?$'; [ $? -ne 0 ]; echo $?)"
+  assert_true "newline path: backslash escaped" "$(printf '%s\n' "$E_REPORT" | grep -qF -- 'c\\d.txt'; echo $?)"
+  assert_true "newline path: unverified list shows one entry" "$(printf '%s\n' "$E_REPORT" | grep -F 'Paths changed since' -A20 | grep -qF -- 'a\nb.txt'; echo $?)"
+}
+test_changed_path_with_newline_one_entry
 
 # Reference (old per-path) encoding of the tracked-index records, for golden comparison.
 ref_index_records() {
@@ -2745,5 +3253,267 @@ test_manifest_batched_hex() {
   assert_true "batched hex: 300-file manifest byte-identical to reference" "$(cmp -s "$TEST_ROOT/ref2.I" "$TEST_ROOT/bh2.I"; echo $?)"
 }
 test_manifest_batched_hex
+
+# R40: manifest temp paths containing backslashes must reach awk verbatim (no
+# `awk -v` escape processing: "\t" / "\n" in the directory name).
+test_manifest_tmpdir_with_backslash() {
+  local d plain bs rc
+  d=$(mk_awkward_repo 3)
+  plain="$TEST_ROOT/bsplain"
+  mkdir -p "$plain"
+  mf "$d" "$plain/m"; assert_eq 0 "$?" "backslash tmpdir: plain write_manifest succeeds"
+  for bs in 'bs\tdir' 'bs\ndir'; do
+    mkdir -p "$TEST_ROOT/$bs"
+    mf "$d" "$TEST_ROOT/$bs/m"; rc=$?
+    assert_eq 0 "$rc" "backslash tmpdir '$bs': write_manifest succeeds"
+    assert_true "backslash tmpdir '$bs': manifest equals the plain-TMPDIR manifest" "$(cmp -s "$plain/m" "$TEST_ROOT/$bs/m"; echo $?)"
+    assert_eq "" "$(ls "$TEST_ROOT/$bs" | grep -v '^m$')" "backslash tmpdir '$bs': no stray temp files"
+  done
+}
+test_manifest_tmpdir_with_backslash
+
+# R27: a failing `od` must not yield a manifest with an empty index section.
+test_manifest_od_failure_fails_closed() {
+  local d bin rc
+  d=$(mk_awkward_repo 2)
+  bin="$TEST_ROOT/odfailbin"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\nexit 1\n' > "$bin/od"
+  chmod +x "$bin/od"
+  rc=0
+  ( cd "$d" && PATH="$bin:$PATH" write_manifest "$TEST_ROOT/odf.m" ) 2> "$TEST_ROOT/odf.err" || rc=$?
+  assert_eq 2 "$rc" "od failure: write_manifest returns 2"
+  assert_true "od failure: names the encoding failure" "$(grep -q 'cannot encode the index' "$TEST_ROOT/odf.err"; echo $?)"
+}
+test_manifest_od_failure_fails_closed
+
+# R37: the intent-to-add transition check runs a bounded number of grep/awk
+# processes however many new files are registered (no per-path passes).
+tr_count_case() {
+  local n="$1" d i bin before after rc oldpath
+  d=$(mk_mrepo)
+  i=0
+  while [ "$i" -lt "$n" ]; do echo "n$i" > "$d/new$i.txt"; i=$((i + 1)); done
+  mf "$d" "$TEST_ROOT/trc.m1"
+  ( cd "$d" && git add -N . ) >/dev/null 2>&1
+  [ -z "${TR_TAMPER:-}" ] || echo more >> "$d/new$((n - 1)).txt"
+  mf "$d" "$TEST_ROOT/trc.m2"
+  bin="$TEST_ROOT/trcbin"
+  rm -rf "$bin"; mkdir -p "$bin"
+  for before in grep awk; do
+    printf '#!/bin/sh\necho x >> "$TRC_COUNT_FILE"\nexec "%s" "$@"\n' "$(command -v "$before")" > "$bin/$before"
+    chmod +x "$bin/$before"
+  done
+  : > "$TEST_ROOT/trc.count"
+  oldpath="$PATH"
+  PATH="$bin:$PATH"
+  TRC_COUNT_FILE="$TEST_ROOT/trc.count" manifest_verify_transition "$TEST_ROOT/trc.m1" "$TEST_ROOT/trc.m2"
+  rc=$?
+  PATH="$oldpath"
+  TR_RC=$rc
+  TR_COUNT=$(wc -l < "$TEST_ROOT/trc.count" | tr -d ' ')
+}
+test_manifest_transition_bounded_processes() {
+  local c_small c_big
+  tr_count_case 5
+  assert_eq 0 "$TR_RC" "bounded transition: 5 new files registered with -N accepted"
+  c_small=$TR_COUNT
+  tr_count_case 60
+  assert_eq 0 "$TR_RC" "bounded transition: 60 new files registered with -N accepted"
+  c_big=$TR_COUNT
+  assert_eq "$c_small" "$c_big" "bounded transition: grep/awk launches independent of file count ($c_small vs $c_big)"
+  [ "$c_big" -le 6 ]
+  assert_eq 0 "$?" "bounded transition: at most 6 grep/awk launches ($c_big)"
+  TR_TAMPER=1 tr_count_case 60
+  assert_eq 1 "$TR_RC" "bounded transition: one edited file among 60 -N files rejected"
+}
+test_manifest_transition_bounded_processes
+
+test_setup_tmp_rejects_unignored_tmpdir_in_repo() {
+  local r out outside
+  r=$(mk_loop_repo)
+  mkdir -p "$r/tmpx" "$r/ign"
+  printf 'ign/\n' >> "$r/.git/info/exclude"
+  # not ignored, inside the repo -> rejected
+  drive "$r" 'REPO_ROOT="'"$r"'"; TMPDIR="'"$r"'/tmpx" setup_tmp; rc=$?; echo "rc=$rc"; echo "T=[$TMP_DIR]"'
+  assert_eq "rc=2" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "tmpdir in repo: unignored rejected (rc 2)"
+  assert_eq "T=[]" "$(printf '%s\n' "$D_OUT" | sed -n 2p)" "tmpdir in repo: TMP_DIR left empty"
+  assert_true "tmpdir in repo: stderr explains" "$([ -n "$D_ERR" ]; echo $?)"
+  assert_true "tmpdir in repo: no leftover sdd-loop dir" "$([ -z "$(ls "$r/tmpx")" ]; echo $?)"
+  # through a symlink into the repo -> still rejected
+  outside="$TEST_ROOT/linkdir.$$"; mkdir -p "$outside"
+  ln -s "$r/tmpx" "$outside/lnk"
+  drive "$r" 'REPO_ROOT="'"$r"'"; TMPDIR="'"$outside"'/lnk" setup_tmp; echo "rc=$?"'
+  assert_eq "rc=2" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "tmpdir in repo: symlinked path rejected"
+  assert_true "tmpdir in repo: symlink case leaves no dir" "$([ -z "$(ls "$r/tmpx")" ]; echo $?)"
+  # in repo but git-ignored -> accepted
+  drive "$r" 'REPO_ROOT="'"$r"'"; TMPDIR="'"$r"'/ign" setup_tmp; echo "rc=$?"; echo "$TMP_DIR"'
+  assert_eq "rc=0" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "tmpdir in repo: ignored accepted"
+  rm -rf "$(printf '%s\n' "$D_OUT" | sed -n 2p)"
+  # outside the repo -> accepted
+  drive "$r" 'REPO_ROOT="'"$r"'"; TMPDIR="'"$outside"'" setup_tmp; echo "rc=$?"; echo "$TMP_DIR"'
+  assert_eq "rc=0" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "tmpdir outside repo: accepted"
+  rm -rf "$(printf '%s\n' "$D_OUT" | sed -n 2p)" "$outside"
+}
+test_setup_tmp_rejects_unignored_tmpdir_in_repo
+
+test_cdpath_ignored() {
+  local r out
+  r=$(mk_loop_repo)
+  # An exported CDPATH makes bash `cd` print the directory; captures must stay single-line.
+  # (a) relative plan path resolves to one correct absolute path
+  D_OUT=$(cd "$r" && CDPATH=. bash -c ". \"$SCRIPT\"; cp docs/plan.md docs/01-x-1-PLAN.md; validate_plan_path docs/01-x-1-PLAN.md; echo \"rc=\$?\"; echo \"ABS=[\$PLAN_ABS]\"" 2>"$TEST_ROOT/drive.err")
+  assert_eq "rc=0" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "cdpath: validate_plan_path succeeds"
+  assert_eq "ABS=[$(cd "$r" && pwd -P)/docs/01-x-1-PLAN.md]" "$(printf '%s\n' "$D_OUT" | sed -n 2p)" "cdpath: plan resolved to one absolute path"
+  # (b) script dir is a single line, even when sourced via a CDPATH-relative path
+  D_OUT=$(cd "$TESTS_DIR/../.." && CDPATH=. bash -c 'BASH_SOURCE_DIR=1; . "'"$SCRIPT"'"; printf "%s\n" "$SDD_LOOP_SCRIPT_DIR"' 2>/dev/null)
+  assert_eq 1 "$(printf '%s\n' "$D_OUT" | wc -l | tr -d ' ')" "cdpath: script dir is one line"
+  assert_eq "$(cd "$TESTS_DIR/.." && pwd -P)" "$D_OUT" "cdpath: script dir correct"
+  # (b2) invoked through a relative path that CDPATH could match
+  D_OUT=$(cd "$TESTS_DIR/../.." && CDPATH=. bash -c 'cd scripts >/dev/null 2>&1; . "'"$SCRIPT"'"; printf "%s\n" "$SDD_LOOP_SCRIPT_DIR"' 2>/dev/null)
+  assert_eq 1 "$(printf '%s\n' "$D_OUT" | wc -l | tr -d ' ')" "cdpath: script dir one line after relative cd"
+}
+test_cdpath_ignored
+
+test_blocking_persist_write_failure() {
+  local r label tgt resp
+  # Function level: each persisting write failing returns 2 with a reason on stderr.
+  r=$(mk_loop_repo)
+  printf 'SDD-LOOP-BASE: main abc\nSDD-LOOP-ISSUE: 1 P1 k t\nSDD-LOOP-VERDICT: REVISE x\n' > "$TEST_ROOT/bp.out"
+  drive "$r" 'BASE_NAME=main; BASE_COMMIT=abc; validate_verify_response "'"$TEST_ROOT"'/bp.out" /dev/full; echo "rc=$?"'
+  assert_eq "rc=2" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "persist: failed issue append returns 2"
+  assert_true "persist: failed issue append explains" "$([ -n "$D_ERR" ]; echo $?)"
+  printf '1 P1 k t\n' > "$TEST_ROOT/bp.issues"
+  rm -f "$TEST_ROOT/bp.issues.blocking"; ln -s /dev/full "$TEST_ROOT/bp.issues.blocking"
+  drive "$r" 'V_VERDICT=REVISE; decide_blocking "'"$TEST_ROOT"'/bp.issues"; echo "rc=$?"'
+  assert_eq "rc=2" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "persist: failed blocking append returns 2"
+  assert_true "persist: failed blocking append explains" "$([ -n "$D_ERR" ]; echo $?)"
+  printf '1 P1 k t\n2 P3 k2 t2\n' > "$TEST_ROOT/bp.split"
+  drive "$r" '_vrl_split_issues "'"$TEST_ROOT"'/bp.split" /dev/full "'"$TEST_ROOT"'/bp.p3"; echo "rc=$?"'
+  assert_eq "rc=2" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "persist: failed IT_BLK append returns 2"
+  assert_true "persist: failed IT_BLK append explains" "$([ -n "$D_ERR" ]; echo $?)"
+  drive "$r" '_vrl_split_issues "'"$TEST_ROOT"'/bp.split" "'"$TEST_ROOT"'/bp.blk" /dev/full; echo "rc=$?"'
+  assert_eq "rc=2" "$(printf '%s\n' "$D_OUT" | sed -n 1p)" "persist: failed IT_P3 append returns 2"
+  assert_true "persist: failed IT_P3 append explains" "$([ -n "$D_ERR" ]; echo $?)"
+  # End to end: the iteration must stop (exit 2), never reach the final test gate.
+  for label in issues issues.blocking blocking.tsv p3.tsv; do
+    case "$label" in
+      issues) tgt='verify.1.issues'; resp="$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')" ;;
+      issues.blocking) tgt='verify.1.issues.blocking'; resp="$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')" ;;
+      blocking.tsv) tgt='iter.1.blocking.tsv'; resp="$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')" ;;
+      p3.tsv) tgt='iter.1.p3.tsv'; resp="$(v_revise 'SDD-LOOP-ISSUE: 1 P3 src/a.sh a nit')" ;;
+    esac
+    e2e_setup
+    fake_out 1 "$resp"
+    fake_hook 1 'for d in "$TMPDIR"/sdd-loop*; do ln -sf /dev/full "$d/'"$tgt"'"; done'
+    E_TMPDIR=$(mktemp -d "$TEST_ROOT/tmpdir.XXXXXX")
+    E_OUT=$(cd "$E_REPO" && PATH="$E_BIN:$PATH" SDD_LOOP_FAKE_DIR="$E_FAKE" \
+      SDD_LOOP_FAKE_LOG="$E_FAKE/argv.log" SDD_LOOP_KILL_GRACE=1 TMPDIR="$E_TMPDIR" CLAUDECODE=1 \
+      bash "$SCRIPT" "$E_PLAN" 2>"$E_FAKE/stderr")
+    E_RC=$?
+    E_ERR=$(cat "$E_FAKE/stderr")
+    E_REPORT=$(cat "$E_REPORT_FILE" 2>/dev/null)
+    assert_eq 2 "$E_RC" "persist e2e ($label): exit 2"
+    assert_eq 0 "$(printf '%s\n' "$E_REPORT" | grep -c 'final test gate')" "persist e2e ($label): final gate not reached"
+    printf '%s\n' "$E_ERR" > "$TEST_ROOT/bp.$label.err"
+    assert_true "persist e2e ($label): stderr reason" "$([ -n "$E_ERR" ]; echo $?)"
+    assert_true "persist e2e ($label): stop record" "$(printf '%s\n' "$E_REPORT" | grep -qF '### Stop:'; echo $?)"
+  done
+}
+test_blocking_persist_write_failure
+
+# R25: a relative TMPDIR is resolved to an absolute path before any mktemp or cd.
+test_relative_tmpdir() {
+  local out err rc td leftovers
+  e2e_setup
+  fake_out 1 "$(v_pass)"
+  mkdir -p "$E_REPO/sub/tmpx"
+  printf 'sub/tmpx/\n' >> "$E_REPO/.git/info/exclude"
+  out=$(cd "$E_REPO/sub" && PATH="$E_BIN:$PATH" SDD_LOOP_FAKE_DIR="$E_FAKE" \
+    SDD_LOOP_FAKE_LOG="$E_FAKE/argv.log" SDD_LOOP_KILL_GRACE=1 CLAUDECODE=1 TMPDIR=tmpx \
+    bash "$SCRIPT" "$E_REPO/$E_PLAN" 2>"$E_FAKE/stderr")
+  rc=$?
+  err=$(cat "$E_FAKE/stderr")
+  assert_eq 0 "$rc" "relative TMPDIR: run from a subdirectory succeeds"
+  assert_eq 0 "$(printf '%s\n' "$err" | grep -c 'cannot set up the private temp dir')" "relative TMPDIR: no temp-dir setup failure"
+  assert_eq 2 "$(printf '%s\n' "$out" | grep -c .)" "relative TMPDIR: stdout has RUN and EXIT"
+  leftovers=$(find "$E_REPO" -name 'sdd-loop-dirty.*' 2>/dev/null | wc -l | tr -d ' ')
+  assert_eq 0 "$leftovers" "relative TMPDIR: no sdd-loop-dirty file left behind"
+  leftovers=$(find "$E_REPO" -name 'sdd-loop*' 2>/dev/null | wc -l | tr -d ' ')
+  assert_eq 0 "$leftovers" "relative TMPDIR: no sdd-loop temp left behind"
+  # An unresolvable relative TMPDIR fails closed: status 2, reason, empty stdout.
+  e2e_setup
+  out=$(cd "$E_REPO" && PATH="$E_BIN:$PATH" SDD_LOOP_FAKE_DIR="$E_FAKE" CLAUDECODE=1 \
+    TMPDIR=no-such-dir bash "$SCRIPT" "$E_PLAN" 2>"$E_FAKE/stderr")
+  rc=$?
+  assert_eq 2 "$rc" "unresolvable relative TMPDIR: exit 2"
+  assert_eq "" "$out" "unresolvable relative TMPDIR: nothing on stdout"
+  assert_true "unresolvable relative TMPDIR: reason on stderr" "$(grep -qi 'TMPDIR' "$E_FAKE/stderr"; echo $?)"
+  assert_eq 0 "$(find "$E_REPO" -name 'sdd-loop*' 2>/dev/null | wc -l | tr -d ' ')" "unresolvable relative TMPDIR: nothing orphaned"
+}
+test_relative_tmpdir
+
+# R26: a rejected report destination must not leave an exclude rule behind.
+test_report_rejected_no_exclude() {
+  local ex before name label setup
+  name=01-x-3-PLAN-VERIFY.md
+  for label in dir symlink tracked; do
+    e2e_setup
+    ex="$E_REPO/.git/info/exclude"
+    case "$label" in
+      dir) mkdir "$E_REPO/$name"; printf 'x\n' > "$E_REPO/$name/f" ;;
+      symlink) ln -s docs "$E_REPO/$name" ;;
+      tracked) printf 'old\n' > "$E_REPO/$name"
+        ( cd "$E_REPO" && git add -f "$name" && git commit -q -m tracked ) >/dev/null 2>&1 ;;
+    esac
+    before=$(cksum < "$ex")
+    e2e_run
+    assert_eq 2 "$E_RC" "rejected report ($label): exit 2"
+    assert_eq "" "$E_OUT" "rejected report ($label): nothing on stdout"
+    assert_true "rejected report ($label): reason on stderr" "$([ -n "$E_ERR" ]; echo $?)"
+    assert_eq "$before" "$(cksum < "$ex")" "rejected report ($label): info/exclude unchanged"
+    assert_eq 0 "$(grep -cF "$name" "$ex")" "rejected report ($label): no rule for the report"
+    if [ "$label" = dir ]; then
+      assert_eq 1 "$(git -C "$E_REPO" status --porcelain -uall | grep -cF "$name/f")" "rejected report (dir): git status still lists the directory"
+    fi
+  done
+  # normal cases still get the exclusion
+  for label in missing regular; do
+    e2e_setup
+    [ "$label" = regular ] && printf 'old\n' > "$E_REPO/$name"
+    e2e_run
+    assert_eq 1 "$(grep -cxF "/$name" "$E_REPO/.git/info/exclude")" "accepted report ($label): rule added once"
+    assert_true "accepted report ($label): ignored" "$(git -C "$E_REPO" check-ignore -q -- "$name"; echo $?)"
+  done
+}
+test_report_rejected_no_exclude
+
+# R31: after each child call the plan must still resolve canonically to the path accepted
+# at preflight (no symlink swap, no parent-directory symlink that moves it).
+test_plan_canonical_postcondition() {
+  local label outside all
+  for label in symlink dirlink; do
+    e2e_setup
+    outside="$TEST_ROOT/outside-01-x-3-PLAN.md"
+    cp "$E_REPO/$E_PLAN" "$outside"
+    case "$label" in
+      symlink) fake_hook 1 "rm -f $E_PLAN; ln -s '$outside' $E_PLAN" ;;
+      dirlink) fake_hook 1 "mv docs docs.real; ln -s docs.real docs" ;;
+    esac
+    fake_out 1 "$(v_pass)"
+    e2e_run
+    all="$E_ERR
+$E_REPORT"
+    assert_eq 2 "$E_RC" "plan canonical ($label): exit 2"
+    assert_true "plan canonical ($label): reason names the plan" "$(printf '%s\n' "$all" | grep -q 'no longer resolves to the accepted path'; echo $?)"
+  done
+  # A regular file replacing the plan at the same canonical path still passes.
+  e2e_setup
+  fake_hook 1 "cp $E_PLAN docs/tmp.copy; rm -f $E_PLAN; mv docs/tmp.copy $E_PLAN"
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "plan canonical (regular replacement): still passes"
+}
+test_plan_canonical_postcondition
 
 test_summary

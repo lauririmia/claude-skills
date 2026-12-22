@@ -11,6 +11,9 @@
 # Bash 3.2-compatible; works on Linux and macOS. Sourceable: main runs only when
 # the file is executed, not when it is sourced (tests source it).
 
+# An exported CDPATH makes `cd` print the directory, corrupting $(cd ... && pwd -P) captures.
+unset CDPATH
+
 SDD_LOOP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SDD_LOOP_DEFAULT_MAX=10
 SDD_LOOP_DEFAULT_TIMEOUT=30
@@ -138,7 +141,16 @@ validate_plan_path() {
   while [ -L "$target" ]; do
     n=$((n + 1))
     [ "$n" -le 40 ] || { _vrl_err "too many symlink levels in plan path '$arg'"; return 2; }
-    link=$(readlink "$target")
+    # The trailing marker keeps a link target ending in a newline intact.
+    link=$(readlink "$target" && printf x) \
+      || { _vrl_err "cannot read the symlink in plan path '$arg'"; return 2; }
+    link="${link%x}"
+    link="${link%$'\n'}"
+    case "$link" in
+      ''|*[!A-Za-z0-9._/-]*)
+        _vrl_err "symlink target in plan path '$arg' is empty or contains characters outside [A-Za-z0-9._/-]"
+        return 2 ;;
+    esac
     case "$link" in
       /*) target="$link" ;;
       *) target="$(dirname "$target")/$link" ;;
@@ -146,7 +158,7 @@ validate_plan_path() {
   done
   [ -f "$target" ] || { _vrl_err "plan '$arg' is not a regular file"; return 2; }
   [ -r "$target" ] || { _vrl_err "plan '$arg' is not readable"; return 2; }
-  dir=$(cd "$(dirname "$target")" 2>/dev/null && pwd -P) \
+  dir=$(cd -P "$(dirname "$target")" 2>/dev/null && pwd -P) \
     || { _vrl_err "cannot resolve the directory of plan '$arg'"; return 2; }
   base=$(basename "$target")
   PLAN_ABS="$dir/$base"
@@ -160,7 +172,8 @@ validate_plan_path() {
       _vrl_err "plan path '$PLAN_REL' contains characters outside [A-Za-z0-9._/-]"
       PLAN_ABS=""; PLAN_REL=""; return 2 ;;
   esac
-  if ! [[ "$base" =~ ^[0-9A-Za-z._-]+-[0-9]+-PLAN(-[0-9]+)?\.md$ ]]; then
+  local plan_re='^[0-9]+-[0-9A-Za-z._-]+-[0-9]+-PLAN(-[0-9]+)?\.md$'
+  if ! [[ "$base" =~ $plan_re ]]; then
     _vrl_err "plan name '$base' does not match <feature-id>-<slug>-<file-id>-PLAN.md or ...-PLAN-<N>.md"
     PLAN_ABS=""; PLAN_REL=""; return 2
   fi
@@ -289,14 +302,20 @@ acquire_lock() {
           printf '  %s: %s\n' "$f" "$(head -n 1 "$LOCK_DIR/$f" 2>/dev/null)"
         fi
       done
-      echo "If you have confirmed that no loop is running, remove it with: rm -r $LOCK_DIR"
+      printf 'If you have confirmed that no loop is running, remove it with: rm -r %q\n' "$LOCK_DIR"
     } >&2
     LOCK_DIR=""
     return 2
   fi
-  printf '%s\n' "$$" > "$LOCK_DIR/pid"
-  date -u +%Y-%m-%dT%H:%M:%SZ > "$LOCK_DIR/started"
-  printf '%s\n' "$plan" > "$LOCK_DIR/plan"
+  # Fail closed: a lock without complete metadata must not be held.
+  if ! { printf '%s\n' "$$" > "$LOCK_DIR/pid" \
+      && date -u +%Y-%m-%dT%H:%M:%SZ > "$LOCK_DIR/started" \
+      && printf '%s\n' "$plan" > "$LOCK_DIR/plan"; } 2>/dev/null; then
+    rm -rf "$LOCK_DIR"
+    _vrl_err "cannot write the lock metadata in $LOCK_DIR"
+    LOCK_DIR=""
+    return 2
+  fi
   return 0
 }
 
@@ -314,6 +333,23 @@ setup_tmp() {
   TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sdd-loop.XXXXXX") \
     || { _vrl_err "cannot create a private temp dir"; return 2; }
   chmod 700 "$TMP_DIR" || { _vrl_err "cannot restrict the temp dir"; return 2; }
+  # A temp dir inside the repo worktree that git does not ignore would show up in the
+  # manifest as a false "verify modified the implementation". Compare physical paths.
+  if [ -n "${REPO_ROOT:-}" ]; then
+    local phys_tmp phys_root
+    phys_tmp=$(cd -P "$TMP_DIR" 2>/dev/null && pwd -P) || phys_tmp=""
+    phys_root=$(cd -P "$REPO_ROOT" 2>/dev/null && pwd -P) || phys_root=""
+    case "$phys_tmp/" in
+      "$phys_root"/*)
+        if [ -n "$phys_root" ] && ! git -C "$phys_root" check-ignore -q -- "$phys_tmp" 2>/dev/null; then
+          rm -rf "$TMP_DIR"
+          TMP_DIR=""
+          _vrl_err "TMPDIR is inside the repository and not git-ignored; set TMPDIR outside the repo or ignore it"
+          return 2
+        fi
+        ;;
+    esac
+  fi
   return 0
 }
 
@@ -357,10 +393,11 @@ set_report_path() {
   REPORT_PATH="$REPO_ROOT/$REPORT_NAME"
 }
 
-# report_path_check: the report destination is safe. Refused (2, reason on stderr):
-# tracked, symlink, exists but not a regular file, link count > 1, inode differs
-# from the one recorded at creation (REPORT_INODE), or not ignored by git.
-report_path_check() {
+# report_shape_check: the report destination has a safe shape; independent of any
+# ignore rule, so it can run before ensure_report_ignored writes one. Refused (2,
+# reason on stderr): tracked, symlink, exists but not a regular file, link count > 1,
+# inode differs from the one recorded at creation (REPORT_INODE), or gone after creation.
+report_shape_check() {
   if git -C "$REPO_ROOT" ls-files --error-unmatch -- "$REPORT_NAME" >/dev/null 2>&1; then
     _vrl_err "report '$REPORT_NAME' is tracked by git"; return 2
   fi
@@ -377,6 +414,13 @@ report_path_check() {
   elif [ -n "${REPORT_INODE:-}" ]; then
     _vrl_err "report '$REPORT_NAME' disappeared (inode changed)"; return 2
   fi
+  return 0
+}
+
+# report_path_check: the report destination is safe: report_shape_check passes and
+# git ignores the report. Refused with 2 (reason on stderr) otherwise.
+report_path_check() {
+  report_shape_check || return 2
   git -C "$REPO_ROOT" check-ignore -q -- "$REPORT_NAME" 2>/dev/null \
     || { _vrl_err "report '$REPORT_NAME' is not ignored by git"; return 2; }
   return 0
@@ -568,7 +612,7 @@ find_issue_log() {
   pre=${pre%-*}
   [ -n "$pre" ] || return 1
   for f in "$dir/$pre"-*-ISSUE-"$n"-LOG.md; do
-    [ -f "$f" ] || continue
+    [ -f "$f" ] || [ -L "$f" ] || continue
     mid=${f##*/}; mid=${mid#"$pre"-}; mid=${mid%-ISSUE-"$n"-LOG.md}
     case "$mid" in ''|*[!0-9]*) continue ;; esac
     id=$((10#$mid))
@@ -599,10 +643,38 @@ EOF_F
   [ -n "$any" ]
 }
 
-# _vrl_count_headings <file>: number of exact "## Verification" lines (LF or CRLF).
+# _vrl_fence_step <line>: Markdown fence tracking, same rules as extract_test_commands
+# (up to 3 spaces + 3+ backticks or tildes opens; a backtick info string may not contain
+# backticks; it closes on the same char, at least as long, only whitespace after). Keeps
+# its state in VRL_INF / VRL_FCH / VRL_FLEN (callers reset VRL_INF="" first) and sets
+# VRL_FENCED=1 when the line is a fence delimiter or inside a fence, else 0.
+_vrl_fence_step() {
+  local l="${1%$'\r'}" re='^ {0,3}(`{3,}|~{3,})(.*)$' fl frest fc
+  VRL_FENCED=0
+  if [[ $l =~ $re ]]; then
+    fl="${BASH_REMATCH[1]}"; frest="${BASH_REMATCH[2]}"; fc="${fl:0:1}"
+    if [ -n "$VRL_INF" ]; then
+      case "$frest" in *[!\ \	]*) ;; *)
+        if [ "$fc" = "$VRL_FCH" ] && [ "${#fl}" -ge "$VRL_FLEN" ]; then VRL_INF=""; fi ;;
+      esac
+      VRL_FENCED=1; return 0
+    fi
+    if ! { [ "$fc" = '`' ] && [ "${frest#*\`}" != "$frest" ]; }; then
+      VRL_INF=1; VRL_FCH="$fc"; VRL_FLEN="${#fl}"; VRL_FENCED=1
+    fi
+    return 0
+  fi
+  [ -z "$VRL_INF" ] || VRL_FENCED=1
+  return 0
+}
+
+# _vrl_count_headings <file>: number of exact "## Verification" lines (LF or CRLF) outside
+# fenced code blocks.
 _vrl_count_headings() {
-  local line n=0
+  local line n=0 VRL_INF="" VRL_FCH="" VRL_FLEN=0 VRL_FENCED=0
   while IFS= read -r line || [ -n "$line" ]; do
+    _vrl_fence_step "$line"
+    [ "$VRL_FENCED" = 0 ] || continue
     case "$line" in '## Verification'|'## Verification'$'\r') n=$((n + 1)) ;; esac
   done < "$1"
   printf '%s' "$n"
@@ -676,6 +748,10 @@ EOF_R
 # over it with mv. Any failure leaves the log untouched: status 2 (phase issue-log).
 update_issue_log() {
   local log="${1:-}" dir base tmp mode outcome count line hasnl state eol nl body bl pend wf
+  local VRL_INF="" VRL_FCH="" VRL_FLEN=0 VRL_FENCED=0
+  if [ -L "$log" ]; then
+    _vrl_err "the issue log '$log' is a symlink; refusing to replace it"; return 2
+  fi
   if [ ! -f "$log" ] || [ ! -r "$log" ]; then
     _vrl_err "cannot read the issue log '$log'"; return 2
   fi
@@ -703,8 +779,13 @@ update_issue_log() {
         hasnl=0
       fi
       nl=$'\n'; [ "$hasnl" = 1 ] || nl=""
+      _vrl_fence_step "$line"
       case "$state" in
         before)
+          if [ "$VRL_FENCED" = 1 ]; then
+            printf '%s%s' "$line" "$nl" || { wf=1; break; }
+            continue
+          fi
           case "$line" in
             '## Verification'|'## Verification'$'\r')
               eol=$'\n'; [ "$line" = '## Verification' ] || eol=$'\r\n'
@@ -715,6 +796,7 @@ update_issue_log() {
             *) printf '%s%s' "$line" "$nl" || { wf=1; break; } ;;
           esac ;;
         in)
+          if [ "$VRL_FENCED" = 1 ]; then pend=""; continue; fi
           case "$line" in
             '## '*)
               if [ -n "$pend" ]; then printf '%s' "$pend"; else printf '%s' "$eol"; fi || { wf=1; break; }
@@ -737,6 +819,13 @@ update_issue_log() {
     rm -f "$tmp"
     _vrl_err "cannot copy the permissions of '$log'"; return 2
   fi
+  # A cancellation requested while finalizing (FIN_PENDING) wins before the commit
+  # point: drop the temp file, leave the log as it was (rc 3 = unchanged).
+  if [ -n "${FIN_PENDING:-}" ]; then
+    rm -f "$tmp"
+    ISSUE_LOG_TMP=""
+    return 3
+  fi
   if ! mv -f "$tmp" "$log" 2>/dev/null; then
     rm -f "$tmp"
     _vrl_err "cannot replace the issue log '$log'"; return 2
@@ -756,10 +845,13 @@ finalize_issue_log() {
   [ -z "${FIN_PENDING:-}" ] || return 0
   [ -n "${PLAN_ABS:-}" ] || return 0
   log=$(find_issue_log "$PLAN_ABS") || return 0
-  if update_issue_log "$log"; then
+  local rc=0
+  update_issue_log "$log" || rc=$?
+  if [ "$rc" = 0 ]; then
     ISSUE_LOG_STATUS=updated
     return 0
   fi
+  [ "$rc" != 3 ] || return 0
   ISSUE_LOG_STATUS=failed
   FIN_CODE=2
   FIN_REASON="cannot update the issue log"
@@ -792,6 +884,7 @@ finalize() {
     FIN_PENDING=${FIN_PENDING#*|}
     FIN_REASON=${FIN_PENDING%|*}
     FIN_PHASE=${FIN_PENDING##*|}
+    FIN_PENDING=""
     FIN_CHILD_CLEAR=1
   fi
   if [ -n "$FIN_CHILD_CLEAR" ]; then child_rc=""; stderr_file=""; fi
@@ -800,6 +893,11 @@ finalize() {
     record_stop "$FIN_CODE" "$FIN_REASON" "$FIN_PHASE" "$child_rc" "$stderr_file" || FIN_CODE=2
   fi
   cleanup_resources
+  # A signal during record_stop/cleanup_resources only set FIN_PENDING again: it still
+  # changes the exit code (the stop record is already written).
+  if [ -n "$FIN_PENDING" ]; then
+    FIN_CODE=${FIN_PENDING%%|*}
+  fi
   # Before SDD-LOOP-RUN (main sets SDD_LOOP_PRE_RUN until then) stdout stays empty.
   [ -n "${SDD_LOOP_PRE_RUN:-}" ] || printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$FIN_CODE"
   exit "$FIN_CODE"
@@ -850,6 +948,17 @@ _vrl_cancel_child() {
   return 0
 }
 
+# _vrl_paths_to_lines: NUL-delimited paths on stdin -> one line per path, with
+# backslash written as \\ and newline as \n so a name never spans lines.
+_vrl_paths_to_lines() {
+  local p
+  while IFS= read -r -d '' p; do
+    p=${p//\\/\\\\}
+    p=${p//$'\n'/\\n}
+    printf '%s\n' "$p"
+  done
+}
+
 # _vrl_refresh_changed: while a revise is unverified, recomputes the paths changed
 # since its pre-revise manifest against the current tree (REVISE_PRE_MANIFEST,
 # REVISE_PREHEAD), so later changes (post-revise tests, a following verify) are
@@ -861,7 +970,7 @@ _vrl_refresh_changed() {
   post="$TMP_DIR/refresh.post"; out="$TMP_DIR/refresh.changed"
   write_manifest "$post" 2>/dev/null || return 0
   manifest_changed_paths "$REVISE_PRE_MANIFEST" "$post" "${REVISE_PREHEAD:-}" 2>/dev/null \
-    | tr '\0' '\n' > "$out" || return 0
+    | _vrl_paths_to_lines > "$out" || return 0
   UNVERIFIED_CHANGED_FILE=$out
 }
 
@@ -919,39 +1028,75 @@ extract_test_commands() {
       return 1
     }
     # Splits the part of the line after the label into backtick segments.
-    function segments(rest, what, kind,   n, parts, i, k) {
+    function segments(rest, what, kind,   n, parts, i, k, t) {
       n = split(rest, parts, bt)
       if ((n - 1) % 2 != 0) { err(what " line has unbalanced backticks"); return 0 }
       k = 0
+      if (n > 1) {
+        if (trim(parts[1]) != "") err(what " line has text before the first command")
+        for (i = 3; i < n; i += 2) {
+          if (parts[i] !~ /^[ \t,]*$/) err(what " line has text between commands (only whitespace and commas allowed)")
+        }
+        # After the last command only whitespace or exactly one complete parenthesised
+        # note is allowed: "(" ... first ")" ... optional final "." and nothing else
+        # (a trailing backslash, "(note) && other (x)", "(a) (b)" or an unclosed "("
+        # would silently drop commands).
+        t = trim(parts[n])
+        if (t != "" && (t !~ /^\([^)]*\)\.?$/ || index(t, bt) > 0)) err(what " line has text after the last command: " t)
+      }
       for (i = 2; i < n; i += 2) {
         k++
         if (check(parts[i], what)) print kind ":" parts[i]
       }
       return k
     }
-    BEGIN { bt = sprintf("%c", 96); sections = 0; insec = 0; nf = 0; nu = 0; last = "" }
+    BEGIN { bt = sprintf("%c", 96); sections = 0; insec = 0; nf = 0; nu = 0; last = ""; prev = 0 }
     {
       line = $0
       sub(/\r$/, "", line)
+      # Markdown code fences (``` or ~~~, indented up to 3 spaces): every line inside
+      # one is skipped, so a quoted example of the format is never taken as real. A
+      # fence closes on the same character, at least as long, with only whitespace after.
+      if (match(line, /^ ? ? ?(```+|~~~+)/)) {
+        fl = substr(line, 1, RLENGTH); sub(/^ +/, "", fl)
+        fc = substr(fl, 1, 1); fn = length(fl); frest = substr(line, RLENGTH + 1)
+        if (infence) {
+          if (fc == fch && fn >= flen && frest ~ /^[ \t]*$/) infence = 0
+          next
+        }
+        # a backtick fence info string may not contain backticks
+        if (!(fc == "`" && index(frest, bt) > 0)) { infence = 1; fch = fc; flen = fn; next }
+      }
+      if (infence) next
       if (substr(line, 1, 3) == "## ") {
         insec = 0
         if (trim(line) == "## Test Commands") { sections++; insec = 1; last = "" }
         next
       }
       if (!insec) next
-      if (substr(line, 1, 21) == "- **Feature tests:** " || line == "- **Feature tests:**") {
-        nf++; last = "F"
-        if (nf == 1) { fseg = segments(substr(line, 21), "Feature tests", "F") }
+      wasentry = prev; prev = 0
+      # The label is recognized whatever follows it, so a malformed variant (tab, no
+      # space) is still counted as an entry (duplicates are detected) and then rejected.
+      if (substr(line, 1, 20) == "- **Feature tests:**") {
+        nf++; last = "F"; prev = 1
+        rest = substr(line, 21)
+        if (rest != "" && substr(rest, 1, 1) != " ") err("Feature tests label must be followed by a space")
+        if (nf == 1) { fseg = segments(rest, "Feature tests", "F") }
         next
       }
-      if (substr(line, 1, 18) == "- **Full suite:** " || line == "- **Full suite:**") {
-        nu++; last = "U"
-        if (nu == 1) { useg = segments(substr(line, 18), "Full suite", "U") }
+      if (substr(line, 1, 17) == "- **Full suite:**") {
+        nu++; last = "U"; prev = 1
+        rest = substr(line, 18)
+        if (rest != "" && substr(rest, 1, 1) != " ") err("Full suite label must be followed by a space")
+        if (nu == 1) { useg = segments(rest, "Full suite", "U") }
         next
       }
       if (substr(line, 1, 2) == "- ") { last = ""; next }
       if (last != "" && line ~ /^[ \t]+[^ \t]/) {
         err((last == "F" ? "Feature tests" : "Full suite") " entry has an indented continuation line")
+      }
+      else if (wasentry && line !~ /^[ \t]*$/ && line !~ /^[-*+#] /) {
+        err((last == "F" ? "Feature tests" : "Full suite") " entry has a continuation line")
       }
     }
     END {
@@ -984,7 +1129,8 @@ EOF_OUT
   FULL_CMD=""
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
-      F:*) printf '%s\n' "${line#F:}" >> "$FEATURE_CMDS_FILE" ;;
+      F:*) printf '%s\n' "${line#F:}" >> "$FEATURE_CMDS_FILE" 2>/dev/null \
+             || { _vrl_err "cannot write the Feature test commands to '$FEATURE_CMDS_FILE'"; return 2; } ;;
       U:*) FULL_CMD="${line#U:}" ;;
     esac
   done <<EOF_OUT
@@ -1000,10 +1146,27 @@ extract_manual_checks() {
   local plan="${1:-}" res
   [ -f "$plan" ] && [ -r "$plan" ] || { _vrl_err "plan '$plan' is not readable"; return 2; }
   res=$(awk '
-    BEGIN { st = 0 }
+    BEGIN { st = 0; bt = sprintf("%c", 96) }
     {
       line = $0
       sub(/\r$/, "", line)
+      # Markdown code fences (same rules as extract_test_commands): fenced lines never
+      # open or close the section, but are kept when inside it.
+      if (match(line, /^ ? ? ?(```+|~~~+)/)) {
+        fl = substr(line, 1, RLENGTH); sub(/^ +/, "", fl)
+        fc = substr(fl, 1, 1); fn = length(fl); frest = substr(line, RLENGTH + 1)
+        if (infence) {
+          if (fc == fch && fn >= flen && frest ~ /^[ \t]*$/) infence = 0
+          if (st == 1) print line
+          next
+        }
+        if (!(fc == "`" && index(frest, bt) > 0)) {
+          infence = 1; fch = fc; flen = fn
+          if (st == 1) print line
+          next
+        }
+      }
+      if (infence) { if (st == 1) print line; next }
       if (substr(line, 1, 3) == "## ") {
         if (st == 1) st = 2
         if (st == 0 && substr(line, 1, 22) == "## Manual verification") { st = 1; found = 1; next }
@@ -1019,14 +1182,22 @@ extract_manual_checks() {
 # the accepted Feature set (ACCEPTED_FEATURE_FILE, else FEATURE_CMDS_FILE) and
 # FULL_CMD.
 write_commands_file() {
-  local out="${1:-}" line src="${ACCEPTED_FEATURE_FILE:-$FEATURE_CMDS_FILE}"
+  local out="${1:-}" line src="${ACCEPTED_FEATURE_FILE:-$FEATURE_CMDS_FILE}" rc
   [ -n "$out" ] || { _vrl_err "write_commands_file: no output path"; return 2; }
-  {
+  [ -f "$src" ] && [ -r "$src" ] || { _vrl_err "the Feature commands file '$src' is not a readable file"; return 2; }
+  (
+    # the loop's status is 1 when "$src" cannot be opened or a printf fails
     while IFS= read -r line || [ -n "$line" ]; do
       printf 'feature: %s\n' "$line"
-    done < "$src"
+    done < "$src" || exit 7
     printf 'full: %s\n' "$FULL_CMD"
-  } > "$out" 2>/dev/null || { _vrl_err "cannot write the commands file '$out'"; return 2; }
+  ) > "$out" 2>/dev/null
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$out" 2>/dev/null
+    _vrl_err "cannot write the commands file '$out' from the Feature commands '$src'"
+    return 2
+  fi
   return 0
 }
 
@@ -1085,7 +1256,6 @@ run_tests_gate() {
 #   H <head|unborn>                        HEAD
 #   I <mode> <blob> <stage> <hexpath>      index entry (git ls-files -s)
 #   S <xy> <hexpath>                       status entry (blanks in xy shown as _)
-#   O <xy> <hexpath>                       rename/copy source of an S record
 #   W <hexpath> f <hash> x|n               regular file (executable bit)
 #   W <hexpath> l <hash>                   symlink (hash of the link target bytes)
 #   W <hexpath> -                          deleted
@@ -1104,8 +1274,8 @@ _vrl_unhex() {
 
 # _vrl_manifest_body <top> <out>: runs in a subshell, leaves temp files at <out>.*.
 _vrl_manifest_body() {
-  local top="$1" out="$2" raw="$2.raw" lsf="$2.ls" stf="$2.st" gl="$2.gl"
-  local head rec meta path hp xy x y tag src h mode blob stage
+  local top="$1" out="$2" raw="$2.raw" lsf="$2.ls" stf="$2.st" gl="$2.gl" hx="$2.hx"
+  local head rec path hp xy tag h mode
   cd "$top" || { _vrl_err "cannot cd to '$top'"; return 2; }
   head=$(git rev-parse --verify -q HEAD 2>/dev/null) || head=unborn
   printf 'H %s\n' "$head" > "$raw" || { _vrl_err "cannot write the manifest"; return 2; }
@@ -1113,8 +1283,11 @@ _vrl_manifest_body() {
   git ls-files -s -z > "$lsf" 2>/dev/null || { _vrl_err "git ls-files failed"; return 2; }
   # One streaming pass: od hexes the whole NUL-separated stream, awk splits it
   # into records (00 ends a record, the first 09 ends the ASCII meta part).
-  od -An -v -tx1 < "$lsf" | LC_ALL=C awk -v raw="$raw" -v gl="$gl" '
+  od -An -v -tx1 < "$lsf" > "$hx" 2>/dev/null || { _vrl_err "cannot encode the index"; return 2; }
+  # Paths go in via ENVIRON, not `awk -v`, which would process backslash escapes.
+  VRL_RAW="$raw" VRL_GL="$gl" LC_ALL=C awk '
     BEGIN {
+      raw = ENVIRON["VRL_RAW"]; gl = ENVIRON["VRL_GL"]
       d = "0123456789"; f = "abcdef"
       for (i = 0; i < 10; i++) dec[sprintf("3%d", i)] = substr(d, i + 1, 1)
       for (i = 0; i < 6; i++) dec["6" substr("123456", i + 1, 1)] = substr(f, i + 1, 1)
@@ -1139,23 +1312,15 @@ _vrl_manifest_body() {
       }
     }
     END { close(raw); close(gl) }
-  ' || { _vrl_err "cannot encode the index"; return 2; }
+  ' "$hx" || { _vrl_err "cannot encode the index"; return 2; }
   git status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$stf" 2>/dev/null \
     || { _vrl_err "git status failed"; return 2; }
   while IFS= read -r -d '' rec; do
     xy=${rec:0:2}
     path=${rec:3}
-    x=${xy:0:1}
-    y=${xy:1:1}
     tag=$(printf '%s' "$xy" | tr ' ' '_')
     hp=$(_vrl_hex "$path")
     printf 'S %s %s\n' "$tag" "$hp" >> "$raw"
-    case "$x$y" in
-      *R*|*C*)
-        IFS= read -r -d '' src || { _vrl_err "malformed git status output"; return 2; }
-        printf 'O %s %s\n' "$tag" "$(_vrl_hex "$src")" >> "$raw"
-        ;;
-    esac
     if grep -qxF -- "$hp" "$gl"; then
       _vrl_err "submodule '$path' is dirty"
       return 2
@@ -1169,6 +1334,9 @@ _vrl_manifest_body() {
         || { _vrl_err "cannot hash '$path'"; return 2; }
       if [ -x "$path" ]; then mode=x; else mode=n; fi
       printf 'W %s f %s %s\n' "$hp" "$h" "$mode" >> "$raw"
+    elif [ -d "$path" ] && case "$xy" in *D*) true ;; *) false ;; esac; then
+      # tracked file replaced by a directory: its children are listed separately
+      printf 'W %s -\n' "$hp" >> "$raw"
     elif [ -e "$path" ]; then
       _vrl_err "unsupported file type: '$path'"
       return 2
@@ -1191,14 +1359,14 @@ write_manifest() {
   top=$(git rev-parse --show-toplevel 2>/dev/null) || { _vrl_err "not inside a git worktree"; return 2; }
   ( _vrl_manifest_body "$top" "$out" )
   rc=$?
-  rm -f "$out.raw" "$out.ls" "$out.st" "$out.gl"
+  rm -f "$out.raw" "$out.ls" "$out.st" "$out.gl" "$out.hx"
   if [ "$rc" -ne 0 ]; then rm -f "$out"; return 2; fi
   return 0
 }
 
-# _vrl_record_hexpaths <manifest>: hex paths mentioned by S/O/W/I records.
+# _vrl_record_hexpaths <manifest>: hex paths mentioned by S/W/I records.
 _vrl_record_hexpaths() {
-  awk '$1 == "I" { print $5 } $1 == "S" || $1 == "O" { print $3 } $1 == "W" { print $2 }' "$1"
+  awk '$1 == "I" { print $5 } $1 == "S" { print $3 } $1 == "W" { print $2 }' "$1"
 }
 
 # manifest_changed_paths <old> <new> <old-head>: prints (NUL-delimited, unique)
@@ -1231,37 +1399,66 @@ manifest_changed_paths() {
 # (status "??" -> " A", identical worktree record, one new empty-blob stage-0
 # index entry), else 1.
 manifest_verify_transition() {
-  local before="${1:-}" after="${2:-}" t hp wb wa ia empty n
+  local before="${1:-}" after="${2:-}" t empty n rc
   cmp -s "$before" "$after" && return 0
   t="${after}.tr.$$"
-  : > "$t.rb"; : > "$t.ra"
+  _vrl_tr_fail() { rm -f "$t.rb" "$t.ra" "$t.cand" "$t.b2" "$t.a2"; return 1; }
+  : > "$t.rb" && : > "$t.ra" || { _vrl_tr_fail; return 1; }
   empty=$(git hash-object -t blob --stdin < /dev/null 2>/dev/null)
-  awk '$1 == "S" && $2 == "??" { print $3 }' "$before" > "$t.cand"
-  while IFS= read -r hp; do
-    [ -n "$hp" ] || continue
-    grep -qxF "S _A $hp" "$after" || continue
-    n=$(awk -v h="$hp" '$1 == "S" && $3 == h' "$before" | wc -l | tr -d ' ')
-    [ "$n" = 1 ] || continue
-    n=$(awk -v h="$hp" '$1 == "S" && $3 == h' "$after" | wc -l | tr -d ' ')
-    [ "$n" = 1 ] || continue
-    wb=$(grep "^W $hp " "$before")
-    wa=$(grep "^W $hp " "$after")
-    [ -n "$wb" ] && [ "$wb" = "$wa" ] || continue
-    [ -z "$(awk -v h="$hp" '$1 == "I" && $5 == h' "$before")" ] || continue
-    ia=$(awk -v h="$hp" '$1 == "I" && $5 == h' "$after")
-    [ "$(printf '%s\n' "$ia" | wc -l | tr -d ' ')" = 1 ] || continue
-    case "$ia" in
-      "I 100644 $empty 0 $hp"|"I 100755 $empty 0 $hp") ;;
-      "I 120000 $empty 0 $hp")
-        # A symlink is registered as 120000 only while the worktree record is a symlink.
-        case "$wa" in "W $hp l "*) ;; *) continue ;; esac ;;
-      *) continue ;;
-    esac
-    printf 'S ?? %s\n' "$hp" >> "$t.rb"
-    printf 'S _A %s\n%s\n' "$hp" "$ia" >> "$t.ra"
-  done < "$t.cand"
-  grep -vxF -f "$t.rb" "$before" > "$t.b2"
-  grep -vxF -f "$t.ra" "$after" > "$t.a2"
+  awk '$1 == "S" && $2 == "??" { print $3 }' "$before" > "$t.cand" || { _vrl_tr_fail; return 1; }
+  # One bounded awk pass over cand + before + after (no per-path processes): a
+  # candidate is accepted only when every condition of the intent-to-add
+  # transition holds; the accepted records are written to $t.rb / $t.ra.
+  TR_RB="$t.rb" TR_RA="$t.ra" TR_EMPTY="$empty" awk '
+    function isbefore() { return FILENAME == ARGV[2] }
+    FILENAME == ARGV[1] { if ($0 != "") cand[$0] = 1; next }
+    {
+      line = $0
+      if ($1 == "S") {
+        k = $3
+        if (k in cand) {
+          if (isbefore()) sb[k]++; else { sa[k]++; if (line == "S _A " k) hasA[k] = 1 }
+        }
+      } else if ($1 == "W") {
+        rest = substr(line, 3); sp = index(rest, " ")
+        if (substr(line, 2, 1) == " " && sp > 0) {
+          k = substr(rest, 1, sp - 1)
+          if (k in cand) {
+            if (isbefore()) { if (k in wb) wb[k] = wb[k] "\n" line; else wb[k] = line }
+            else { if (k in wa) wa[k] = wa[k] "\n" line; else wa[k] = line }
+          }
+        }
+      } else if ($1 == "I") {
+        k = $5
+        if (k in cand) {
+          if (isbefore()) ib[k]++; else { ia[k]++; ial[k] = line }
+        }
+      }
+    }
+    END {
+      rb = ENVIRON["TR_RB"]; ra = ENVIRON["TR_RA"]; empty = ENVIRON["TR_EMPTY"]
+      printf "" > rb; printf "" > ra
+      for (k in cand) {
+        if (k == "" || !(k in hasA)) continue
+        if (sb[k] != 1 || sa[k] != 1) continue
+        if (!(k in wb) || !(k in wa) || wb[k] != wa[k]) continue
+        if (ib[k] != 0 || ia[k] != 1) continue
+        l = ial[k]
+        if (l == "I 100644 " empty " 0 " k || l == "I 100755 " empty " 0 " k) { }
+        else if (l == "I 120000 " empty " 0 " k) {
+          if (substr(wa[k], 1, length("W " k " l ")) != "W " k " l ") continue
+        } else continue
+        print "S ?? " k >> rb
+        print "S _A " k >> ra
+        print l >> ra
+      }
+      close(rb); close(ra)
+    }
+  ' "$t.cand" "$before" "$after" || { _vrl_tr_fail; return 1; }
+  grep -vxF -f "$t.rb" "$before" > "$t.b2"; rc=$?
+  [ "$rc" -le 1 ] || { _vrl_tr_fail; return 1; }
+  grep -vxF -f "$t.ra" "$after" > "$t.a2"; rc=$?
+  [ "$rc" -le 1 ] || { _vrl_tr_fail; return 1; }
   cmp -s "$t.b2" "$t.a2"
   n=$?
   rm -f "$t.rb" "$t.ra" "$t.cand" "$t.b2" "$t.a2"
@@ -1405,6 +1602,12 @@ check_postconditions() {
     || { _vrl_pc_fail "$phase" "the index has unresolved merge conflicts"; return 2; }
   [ -f "$PLAN_ABS" ] && [ -r "$PLAN_ABS" ] \
     || { _vrl_pc_fail "$phase" "plan '$PLAN_REL' is no longer a readable regular file"; return 2; }
+  # Re-resolve as validate_plan_path does (cd -P of the directory + basename, no symlinked
+  # plan file): it must still be the accepted canonical path, hence inside the worktree.
+  cur=$(cd -P "$(dirname "$PLAN_ABS")" 2>/dev/null && pwd -P) || cur=""
+  if [ -L "$PLAN_ABS" ] || [ -z "$cur" ] || [ "$cur/$(basename "$PLAN_ABS")" != "$PLAN_ABS" ]; then
+    _vrl_pc_fail "$phase" "plan '$PLAN_REL' no longer resolves to the accepted path"; return 2
+  fi
   # 2. Test commands: Full suite byte-identical; Feature set superset (revise) or equal.
   save_f="$FEATURE_CMDS_FILE"
   save_full="$FULL_CMD"
@@ -1448,6 +1651,7 @@ check_postconditions() {
       _vrl_pc_fail verify "no manifest was recorded before verify"; return 2
     fi
     post="${TMP_DIR:-${TMPDIR:-/tmp}}/post-verify.manifest"
+    VERIFIED_MANIFEST=""
     if ! write_manifest "$post"; then
       rm -f "$nf"
       _vrl_pc_fail fingerprint "cannot fingerprint the repository after verify"; return 2
@@ -1456,7 +1660,8 @@ check_postconditions() {
       rm -f "$nf" "$post"
       _vrl_pc_fail verify "verify modified the implementation"; return 2
     fi
-    rm -f "$post"
+    # Retain the accepted post-verify manifest: the final test gate must start from it.
+    VERIFIED_MANIFEST="$post"
   fi
   # 4. The report is still safe, the same file, and ignored.
   if ! report_path_check; then
@@ -1613,7 +1818,8 @@ validate_verify_response() {
           _vrl_err "protocol error: malformed or out-of-order SDD-LOOP-ISSUE line (expected ordinal $expect): $(printf '%s' "$line" | tr -d '\000-\037\177' | head -c 200)"
           return 2
         fi
-        printf '%s %s %s %s\n' "$n" "$type" "$key" "$title" >> "$issues"
+        printf '%s %s %s %s\n' "$n" "$type" "$key" "$title" >> "$issues" \
+          || { _vrl_err "cannot write $issues"; return 2; }
         expect=$((expect + 1))
         ;;
       "SDD-LOOP-VERDICT: "*)
@@ -1660,7 +1866,8 @@ decide_blocking() {
     total=$((total + 1))
     n=${line%% *}; rest=${line#* }; type=${rest%% *}
     case "$type" in
-      PLAN|DOD|P0|P1|P2) blocking=$((blocking + 1)); printf '%s\n' "$line" >> "$BLOCKING_FILE" ;;
+      PLAN|DOD|P0|P1|P2) blocking=$((blocking + 1))
+        printf '%s\n' "$line" >> "$BLOCKING_FILE" || { _vrl_err "cannot write $BLOCKING_FILE"; return 2; } ;;
     esac
   done < "$f"
   if [ "${V_VERDICT:-}" = PASS ] && [ "$blocking" -gt 0 ]; then
@@ -1682,7 +1889,19 @@ blocking_key_set() {
     case "$type" in
       PLAN|DOD|P0|P1|P2) printf '%s %s\n' "$type" "$key" ;;
     esac
-  done < "$1" | LC_ALL=C sort -u
+  done < "$1" | LC_ALL=C awk '
+    # Canonicalize: upper-case the hex digits of each valid %xx escape.
+    {
+      n = split($0, parts, "%")
+      out = parts[1]
+      for (i = 2; i <= n; i++) {
+        p = parts[i]
+        h = substr(p, 1, 2)
+        if (h ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) p = toupper(h) substr(p, 3)
+        out = out "%" p
+      }
+      print out
+    }' | LC_ALL=C sort -u
 }
 
 # repeat_of <set_file> <k>: compare <set_file> (iteration k's key set) with
@@ -1826,14 +2045,17 @@ _vrl_reason_from() {
 # the report's "TYPE<TAB>KEY<TAB>title" lists.
 _vrl_split_issues() {
   local n t k title
-  : > "$2" && : > "$3" || return 2
+  : > "$2" && : > "$3" || { _vrl_err "cannot write the issue lists"; return 2; }
   while read -r n t k title; do
     [ -n "$n" ] || continue
     case "$t" in
-      P3) printf '%s\t%s\t%s\n' "$t" "$k" "$title" >> "$3" ;;
-      *) printf '%s\t%s\t%s\n' "$t" "$k" "$title" >> "$2" ;;
+      P3) printf '%s\t%s\t%s\n' "$t" "$k" "$title" >> "$3" \
+            || { _vrl_err "cannot write $3"; return 2; } ;;
+      *) printf '%s\t%s\t%s\n' "$t" "$k" "$title" >> "$2" \
+            || { _vrl_err "cannot write $2"; return 2; } ;;
     esac
   done < "$1"
+  return 0
 }
 
 # _vrl_child_timeout <minutes>: seconds for run_child (minutes x _vrl_time_unit).
@@ -1884,6 +2106,9 @@ _iter_final_gate() {
   local pre="$TMP_DIR/gate.$ITER.pre" post="$TMP_DIR/gate.$ITER.post"
   SDD_LOOP_PHASE=fingerprint
   write_manifest "$pre" || _iter_stop 2 "cannot fingerprint the repository before the final test gate" fingerprint
+  if [ -z "${VERIFIED_MANIFEST:-}" ] || [ ! -f "$VERIFIED_MANIFEST" ] || ! cmp -s "$VERIFIED_MANIFEST" "$pre"; then
+    _iter_stop 2 "the repository changed between verify and the final test gate" fingerprint
+  fi
   _iter_tests "gate-$ITER"
   if [ "$T_VERDICT" = FAIL ]; then
     _iter_stop 1 "verify found no blocking issues but tests fail" tests
@@ -1904,7 +2129,7 @@ _iter_fixed() {
   local n kind reason it t k title
   while read -r n kind reason; do
     [ "$kind" = FIXED ] || continue
-    it=$(awk -v n="$n" '$1 == n' "$1" | head -n 1)
+    it=$(VRL_N="$n" awk '$1 == ENVIRON["VRL_N"]' "$1" | head -n 1)
     read -r _ t k title <<EOF_X
 $it
 EOF_X
@@ -1919,7 +2144,7 @@ _iter_dismissed() {
   : > "$3" || return 2
   while read -r n kind reason; do
     [ "$kind" = NOT_REAL ] || continue
-    it=$(awk -v n="$n" '$1 == n' "$1" | head -n 1)
+    it=$(VRL_N="$n" awk '$1 == ENVIRON["VRL_N"]' "$1" | head -n 1)
     read -r _ t k title <<EOF_D
 $it
 EOF_D
@@ -1971,13 +2196,13 @@ iteration() {
   if [ "$V_VERDICT" = ERROR ]; then
     _iter_stop 2 "verify reported an error: ${V_REASON:-no reason given}" verify
   fi
-  # The tree has now been judged by a verify: no unverified revise is pending.
-  UNVERIFIED_REVISE_K=""
-  UNVERIFIED_CHANGED_FILE=""
   # 3. Decide.
   if ! decide_blocking "$issues" 2>"$errf"; then
     _iter_stop 2 "$(_vrl_reason_from "$errf" "protocol error in the verify response")" verify
   fi
+  # The tree has now been judged by a consistent verify: no unverified revise is pending.
+  UNVERIFIED_REVISE_K=""
+  UNVERIFIED_CHANGED_FILE=""
   _vrl_split_issues "$issues" "$IT_BLK" "$IT_P3" || _iter_stop 2 "cannot write the issue lists" verify
   if [ ! -s "$BLOCKING_FILE" ]; then
     IT_DECISION="no blocking issues: final test gate"
@@ -2013,7 +2238,7 @@ iteration() {
     || _iter_stop 2 "cannot start the revise call" revise
   # Changed paths, while they can still be computed (also for the stop record).
   if write_manifest "$post" 2>/dev/null; then
-    manifest_changed_paths "$pre" "$post" "$prehead" | tr '\0' '\n' > "$IT_CHANGED"
+    manifest_changed_paths "$pre" "$post" "$prehead" | _vrl_paths_to_lines > "$IT_CHANGED"
     UNVERIFIED_CHANGED_FILE=$IT_CHANGED
   else
     rm -f "$post"
@@ -2059,6 +2284,26 @@ $(_report_list "$d/iter.$k.dismissed")"
   return 0
 }
 
+# resolve_tmpdir: make TMPDIR absolute before any mktemp or cd (R25), the way
+# run-tests.sh does. Exports the resolved path. Returns 0, or 2 with the reason
+# on stderr and nothing on stdout.
+resolve_tmpdir() {
+  local raw abs
+  raw="${TMPDIR:-/tmp}"
+  case "$raw" in
+    *$'\n'*) _vrl_err "TMPDIR contains a newline"; return 2 ;;
+  esac
+  # The trailing marker keeps a resolved path ending in a newline intact.
+  abs=$(CDPATH= cd -- "$raw" 2>/dev/null && pwd -P && printf x) \
+    || { _vrl_err "TMPDIR is not an accessible directory"; return 2; }
+  abs="${abs%x}"
+  abs="${abs%$'\n'}"
+  case "$abs" in
+    *$'\n'*) _vrl_err "TMPDIR contains a newline"; return 2 ;;
+  esac
+  export TMPDIR="$abs"
+}
+
 main() {
   local rc
   case "${1:-}" in
@@ -2072,6 +2317,7 @@ main() {
   SDD_LOOP_PHASE=preflight
   parse_args "$@" || return 2
   validate_plan_path "$PLAN_ARG" || return 2
+  resolve_tmpdir || return 2
   check_repo_state || return 2
   check_tools || { rm -f "$DIRTY_FILE"; return 2; }
   check_submodules_clean || { rm -f "$DIRTY_FILE"; return 2; }
@@ -2095,7 +2341,7 @@ main() {
   fi
   if [ "$rc" = 0 ]; then
     set_report_path "$PLAN_ABS"
-    ensure_report_ignored && report_path_check || rc=2
+    report_shape_check && ensure_report_ignored && report_path_check || rc=2
   fi
   if [ "$rc" = 0 ]; then
     PLUGIN_DIR=$(cd "$SDD_LOOP_SCRIPT_DIR/.." && pwd -P) \
