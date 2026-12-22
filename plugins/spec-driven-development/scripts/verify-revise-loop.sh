@@ -308,8 +308,10 @@ init_run_id() {
 }
 
 # emit_run: the one SDD-LOOP-RUN line (stdout carries only RUN and EXIT lines).
+# Ends the pre-RUN state (SDD_LOOP_PRE_RUN) right after the line.
 emit_run() {
   printf 'SDD-LOOP-RUN: %s %s\n' "$RUN_ID" "$REPORT_PATH"
+  SDD_LOOP_PRE_RUN=""
 }
 
 # cleanup_resources: idempotent; releases the lock and removes the temp dir.
@@ -802,7 +804,13 @@ _vrl_on_exit() {
 # to go, then KILL its process group; then, as after any child end, TERM/KILL to
 # whatever is left of its group, and only then the watcher is killed and reaped.
 _vrl_cancel_child() {
-  local pid="${CHILD_PID:-}" wpid="${CHILD_WATCHER_PID:-}" grace polls n=0
+  local last="$!" pid="${CHILD_PID:-}" wpid="${CHILD_WATCHER_PID:-}" grace polls n=0
+  # A signal in run_child's start window: a process forked but not yet assigned
+  # is the newest $! (never the value from before this run_child call).
+  if [ -n "${CHILD_STARTING:-}" ] && [ -n "$last" ] && [ "$last" != "${CHILD_BANG_BEFORE:-}" ]; then
+    [ -n "$pid" ] || pid=$last
+    [ -n "$wpid" ] || [ "$last" = "$pid" ] || wpid=$last
+  fi
   [ -n "$pid" ] || return 0
   grace="${SDD_LOOP_KILL_GRACE:-10}"
   case "$grace" in ''|*[!0-9]*) grace=10 ;; esac
@@ -821,6 +829,7 @@ _vrl_cancel_child() {
   fi
   CHILD_PID=""
   CHILD_WATCHER_PID=""
+  CHILD_STARTING=""
   return 0
 }
 
@@ -851,6 +860,7 @@ _vrl_on_signal() {
   fi
   [ -z "${SDD_LOOP_INTERRUPTING:-}" ] || return 0
   SDD_LOOP_INTERRUPTING=$code
+  [ -z "${SDD_LOOP_PRE_RUN:-}" ] || printf 'interrupted before start\n' >&2
   _vrl_cancel_child
   _vrl_interrupt_changed
   # IT_REPORTED is set but empty only while an iteration's section is still open.
@@ -1264,9 +1274,14 @@ run_child() {
     || { _vrl_err "run_child: cannot create a temp file"; return 2; }
   rm -f "$flag"
   case "$-" in *m*) had_m=1 ;; esac
+  # Start window: until CHILD_PID / CHILD_WATCHER_PID are assigned, the signal
+  # path finds a just-forked process through $! (compared with the value before).
+  CHILD_BANG_BEFORE=$!
+  CHILD_STARTING=1
   set -m
   "$@" < /dev/null > "$out" 2> "$err" &
   pid=$!
+  CHILD_PID=$pid
   (
     trap - EXIT INT TERM
     sleep "$tmo"
@@ -1280,9 +1295,8 @@ run_child() {
     kill -KILL -- "-$pid" 2>/dev/null
   ) < /dev/null > /dev/null 2>&1 &
   wpid=$!
-  [ -n "$had_m" ] || set +m
-  CHILD_PID=$pid
   CHILD_WATCHER_PID=$wpid
+  [ -n "$had_m" ] || set +m
   # `wait` also returns when the child stops or a trapped signal arrives: keep
   # waiting until the child is really gone (the watcher ends a stopped child).
   while :; do
@@ -1299,6 +1313,7 @@ run_child() {
   rm -f "$flag"
   CHILD_PID=""
   CHILD_WATCHER_PID=""
+  CHILD_STARTING=""
   return 0
 }
 
@@ -2051,7 +2066,6 @@ main() {
   fi
   KEYSETS_DIR=$TMP_DIR
   emit_run
-  SDD_LOOP_PRE_RUN=""
   report_run_header
   unset CLAUDECODE
   ITER=0

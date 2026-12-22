@@ -2494,8 +2494,52 @@ test_signal_before_run_line() {
     assert_eq "$code" "$D_RC" "pre-RUN $sig: exit $code"
     assert_eq "" "$D_OUT" "pre-RUN $sig: stdout empty (no EXIT without RUN)"
     assert_true "pre-RUN $sig: lock removed" "$([ ! -e "$lock" ]; echo $?)"
-    assert_true "pre-RUN $sig: temp dir removed" "$([ -s "$tmpf" ] && [ ! -e "$(cat "$tmpf")" ]; echo $?)"
+    assert_true "pre-RUN $sig: temp dir path recorded" "$([ -n "$(cat "$tmpf" 2>/dev/null)" ]; echo $?)"
+    assert_true "pre-RUN $sig: temp dir removed" "$([ -n "$(cat "$tmpf" 2>/dev/null)" ] && [ ! -e "$(cat "$tmpf")" ]; echo $?)"
+    assert_true "pre-RUN $sig: stderr says interrupted before start" "$(printf '%s' "$D_ERR" | grep -qF 'interrupted before start'; echo $?)"
   done
+}
+
+# emit_run itself ends the pre-RUN state (no gap between RUN and the EXIT gate).
+test_emit_run_clears_pre_run() {
+  local r
+  r=$(mk_loop_repo)
+  drive "$r" 'RUN_ID=abc; REPORT_PATH=/r/report.md; SDD_LOOP_PRE_RUN=1; emit_run; echo "pre=[$SDD_LOOP_PRE_RUN]"'
+  assert_eq "SDD-LOOP-RUN: abc /r/report.md
+pre=[]" "$D_OUT" "emit_run: clears SDD_LOOP_PRE_RUN after the RUN line"
+}
+
+# A signal in run_child's start window (child forked, CHILD_PID / CHILD_WATCHER_PID
+# not yet known to the caller) must still cancel both. The window has no hook
+# point, so the cancel path is driven with the exact states it can see: the new
+# child only in $! (CHILD_STARTING set), and the watcher only in $!.
+test_cancel_child_start_window() {
+  local r cpid wpid
+  r=$(mk_loop_repo)
+  # child forked, CHILD_PID not yet assigned
+  drive "$r" 'sleep 0.1 & wait $!; CHILD_BANG_BEFORE=$!; CHILD_PID=""; CHILD_WATCHER_PID=""
+    CHILD_STARTING=1; set -m; sleep 30 & set +m; echo "$!"; SDD_LOOP_KILL_GRACE=1 _vrl_cancel_child
+    kill -0 "$!" 2>/dev/null && echo alive || echo gone'
+  cpid=$(printf '%s\n' "$D_OUT" | sed -n 1p)
+  assert_eq gone "$(printf '%s\n' "$D_OUT" | sed -n 2p)" "cancel: child known only through \$! is cancelled"
+  [ -z "$cpid" ] || kill -KILL "$cpid" 2>/dev/null
+  # no child started in this call ($! is the previous call's): nothing is killed
+  drive "$r" 'sleep 30 & old=$!; CHILD_BANG_BEFORE=$old; CHILD_PID=""; CHILD_STARTING=1
+    SDD_LOOP_KILL_GRACE=1 _vrl_cancel_child; kill -0 "$old" 2>/dev/null && echo alive; kill -KILL "$old"'
+  assert_eq alive "$D_OUT" "cancel: stale \$! is never signalled"
+  # child known, watcher forked, CHILD_WATCHER_PID not yet assigned
+  drive "$r" 'CHILD_STARTING=1; set -m; sleep 30 & CHILD_PID=$!; sleep 30 & set +m; w=$!
+    echo "$CHILD_PID $w"; SDD_LOOP_KILL_GRACE=1 _vrl_cancel_child
+    kill -0 "$CHILD_PID" 2>/dev/null; a=$?; kill -0 "$w" 2>/dev/null; b=$?; echo "$a $b"'
+  cpid=$(printf '%s\n' "$D_OUT" | sed -n 1p | cut -d' ' -f1)
+  wpid=$(printf '%s\n' "$D_OUT" | sed -n 1p | cut -d' ' -f2)
+  assert_eq "1 1" "$(printf '%s\n' "$D_OUT" | sed -n 2p)" "cancel: child and watcher known only through \$! both gone"
+  kill -KILL "$cpid" "$wpid" 2>/dev/null
+  # run_child publishes CHILD_PID before forking the watcher (source order).
+  assert_true "run_child: CHILD_PID set right after the child fork" \
+    "$(awk '/^run_child\(\)/{f=1} f&&/pid=\$!/{getline; print; exit}' "$SCRIPT" | grep -q 'CHILD_PID=\$pid'; echo $?)"
+  assert_true "run_child: CHILD_WATCHER_PID set right after the watcher fork" \
+    "$(awk '/^run_child\(\)/{f=1} f&&/wpid=\$!/{getline; print; exit}' "$SCRIPT" | grep -q 'CHILD_WATCHER_PID=\$wpid'; echo $?)"
 }
 
 test_e2e_term_during_verify
@@ -2504,5 +2548,7 @@ test_e2e_term_during_runner
 test_e2e_term_during_revise
 test_e2e_crash_leftover_lock
 test_signal_before_run_line
+test_emit_run_clears_pre_run
+test_cancel_child_start_window
 
 test_summary
