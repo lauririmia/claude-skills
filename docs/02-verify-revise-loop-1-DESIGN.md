@@ -21,6 +21,8 @@ The loop stops on its own and leaves a report:
 - Every `claude -p` call gets `--permission-mode bypassPermissions` explicitly.
 - Preconditions: refuse on `main`/`master`, if the PLAN file does not exist, or if `claude`/`codex` are not on PATH. A dirty working tree does not block the start.
 - Bash 3.2-compatible, Linux and macOS.
+- The thin skill is named `refine`: invoked as `/sdd:refine <plan> [--max N]`.
+- When the implementation is done, the sdd plugin version goes to `1.10.0` (from 1.9.20).
 
 ## Out of Scope
 Automatic merge, push or `sdd:finalize` (finalize stays manual); Telegram notifications; full per-call logs; a dedicated stdout summary from the script; any change to the manual behavior of verify/revise.
