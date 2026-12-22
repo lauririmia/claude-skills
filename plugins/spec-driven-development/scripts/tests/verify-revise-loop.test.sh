@@ -1168,6 +1168,14 @@ test_manifest_transition() {
   assert_eq 1 "$TR_RC" "transition: HEAD change rejected"
   transition_case "echo n > new.txt" "git add -N new.txt; chmod +x new.txt"
   assert_eq 1 "$TR_RC" "transition: mode change after -N rejected"
+  transition_case "ln -s a.txt link" "git add -N link"
+  assert_eq 0 "$TR_RC" "transition: -N of an untracked symlink accepted"
+  transition_case "ln -s a.txt link" "git add -N link; ln -sfn other link"
+  assert_eq 1 "$TR_RC" "transition: symlink retargeted after -N rejected"
+  transition_case "ln -s a.txt link" "git add -N link; rm link; echo x > link"
+  assert_eq 1 "$TR_RC" "transition: symlink replaced by file after -N rejected"
+  transition_case "echo n > new.txt" "git add -N new.txt; rm new.txt; ln -s a.txt new.txt"
+  assert_eq 1 "$TR_RC" "transition: file replaced by symlink after -N rejected"
 }
 # extract_test_commands resets its outputs at entry; the gate's runner reads /dev/null.
 test_extract_resets_outputs() {

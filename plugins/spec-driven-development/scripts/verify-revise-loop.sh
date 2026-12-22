@@ -1217,6 +1217,9 @@ manifest_verify_transition() {
     [ "$(printf '%s\n' "$ia" | wc -l | tr -d ' ')" = 1 ] || continue
     case "$ia" in
       "I 100644 $empty 0 $hp"|"I 100755 $empty 0 $hp") ;;
+      "I 120000 $empty 0 $hp")
+        # A symlink is registered as 120000 only while the worktree record is a symlink.
+        case "$wa" in "W $hp l "*) ;; *) continue ;; esac ;;
       *) continue ;;
     esac
     printf 'S ?? %s\n' "$hp" >> "$t.rb"
