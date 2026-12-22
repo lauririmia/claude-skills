@@ -2299,4 +2299,210 @@ test_cleanup_removes_issue_log_tmp
 test_finalize_record_failure_after_commit
 test_finalize_interrupt_after_commit
 
+# ---- Task 12: interruption ---------------------------------------------------------
+
+# wait_file <file>: up to 10 s for <file> to exist.
+wait_file() {
+  local n=0
+  while [ ! -e "$1" ]; do
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 0
+}
+# pg_gone <pgid>: up to 3 s for the whole process group to be gone.
+pg_gone() {
+  local n=0
+  while kill -0 -- "-$1" 2>/dev/null; do
+    [ "$n" -lt 30 ] || return 1
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 0
+}
+# sleep_hook: a claude hook that records the stub's pid (its own process group, see
+# run_child) and whether CLAUDECODE is set, signals readiness, then sleeps.
+sleep_hook() {
+  printf '%s\n' '[ -z "${CLAUDECODE+x}" ] && touch "$SDD_LOOP_FAKE_DIR/no-claudecode"' \
+    "${1:-:}" \
+    'echo "$PPID" > "$SDD_LOOP_FAKE_DIR/child.tmp" && mv "$SDD_LOOP_FAKE_DIR/child.tmp" "$SDD_LOOP_FAKE_DIR/child.pid"' \
+    'sleep 30'
+}
+# bg_start [args...]: the script on E_PLAN in the background (exec: E_PID is the
+# script itself) with a private TMPDIR (E_TMPDIR).
+bg_start() {
+  E_TMPDIR=$(mktemp -d "$TEST_ROOT/tmpdir.XXXXXX")
+  ( cd "$E_REPO" && PATH="$E_BIN:$PATH" SDD_LOOP_FAKE_DIR="$E_FAKE" \
+    SDD_LOOP_FAKE_LOG="$E_FAKE/argv.log" SDD_LOOP_KILL_GRACE=1 \
+    SDD_LOOP_TIME_UNIT="${E_UNIT:-}" TMPDIR="$E_TMPDIR" CLAUDECODE=1 \
+    exec bash "$SCRIPT" "$E_PLAN" "$@" ) > "$E_FAKE/stdout" 2> "$E_FAKE/stderr" &
+  E_PID=$!
+}
+# bg_finish: waits for the background script; sets E_RC, E_OUT, E_ERR, E_REPORT.
+bg_finish() {
+  wait "$E_PID"
+  E_RC=$?
+  E_OUT=$(cat "$E_FAKE/stdout")
+  E_ERR=$(cat "$E_FAKE/stderr")
+  E_REPORT=$(cat "$E_REPORT_FILE" 2>/dev/null)
+}
+# int_catchable: INT can be trapped here (not ignored on entry, e.g. a background run).
+int_catchable() {
+  bash -c 'trap "exit 7" INT; kill -INT $$; sleep 1; exit 0'
+  [ "$?" = 7 ]
+}
+# e2e_interrupted <label> <code> <phase>: the common interruption assertions.
+e2e_interrupted() {
+  assert_eq "$2" "$E_RC" "$1: exit $2"
+  e2e_protocol "$1"
+  e2e_stop "$1" interrupted
+  e2e_has "$1: phase" "- Phase: \`$3\`"
+  e2e_has "$1: exit code in stop record" "- Exit code: $2"
+  assert_true "$1: lock removed" "$([ ! -e "$E_REPO/.git/sdd-verify-revise-loop.lock" ]; echo $?)"
+}
+
+test_e2e_term_during_verify() {
+  local start child
+  e2e_setup
+  fake_hook 1 "$(sleep_hook)"
+  start=$SECONDS
+  bg_start
+  if ! wait_file "$E_FAKE/child.pid"; then
+    assert_true "TERM verify: fake claude started" 1
+    kill -KILL "$E_PID" 2>/dev/null
+    return
+  fi
+  child=$(cat "$E_FAKE/child.pid")
+  kill -TERM "$E_PID"
+  bg_finish
+  e2e_interrupted "TERM verify" 143 verify
+  assert_eq 1 "$(printf '%s\n' "$E_OUT" | grep -c '^SDD-LOOP-EXIT:')" "TERM verify: one EXIT line"
+  assert_true "TERM verify: child process group gone" "$(pg_gone "$child"; echo $?)"
+  assert_eq "" "$(ls "$E_TMPDIR" | grep '^sdd-loop' )" "TERM verify: temp dir removed"
+  assert_true "TERM verify: CLAUDECODE absent for claude" "$([ -e "$E_FAKE/no-claudecode" ]; echo $?)"
+  assert_eq 0 "$(printf '%s\n' "$E_REPORT" | grep -c 'are unverified')" "TERM verify: no unverified note"
+  e2e_has "TERM verify: iteration section" "### Iteration 1"
+  assert_true "TERM verify: prompt (no 30 s wait)" "$([ $((SECONDS - start)) -lt 15 ]; echo $?)"
+}
+
+test_e2e_int_foreground() {
+  local child
+  if ! int_catchable; then
+    echo "SKIP: INT is ignored in this shell (background run); INT test not run" >&2
+    return
+  fi
+  e2e_setup
+  fake_hook 1 "$(sleep_hook)"
+  (
+    wait_file "$E_FAKE/child.pid" || exit 1
+    kill -INT "$(head -n 1 "$E_REPO/.git/sdd-verify-revise-loop.lock/pid")"
+  ) &
+  E_TMPDIR=$(mktemp -d "$TEST_ROOT/tmpdir.XXXXXX")
+  TMPDIR="$E_TMPDIR" e2e_run
+  wait
+  child=$(cat "$E_FAKE/child.pid" 2>/dev/null)
+  e2e_interrupted "INT foreground" 130 verify
+  assert_true "INT foreground: child process group gone" "$([ -n "$child" ] && pg_gone "$child"; echo $?)"
+  assert_eq "" "$(ls "$E_TMPDIR" | grep '^sdd-loop')" "INT foreground: temp dir removed"
+}
+
+test_e2e_term_during_runner() {
+  local cmdpid
+  e2e_setup "\`echo \$\$ > $TEST_ROOT/runner-cmd.pid; sleep 30\`"
+  rm -f "$TEST_ROOT/runner-cmd.pid"
+  fake_out 1 "$(v_pass)"
+  bg_start
+  if ! wait_file "$TEST_ROOT/runner-cmd.pid"; then
+    assert_true "TERM runner: test command started" 1
+    kill -KILL "$E_PID" 2>/dev/null
+    return
+  fi
+  cmdpid=$(cat "$TEST_ROOT/runner-cmd.pid")
+  kill -TERM "$E_PID"
+  bg_finish
+  e2e_interrupted "TERM runner" 143 tests
+  assert_true "TERM runner: test command gone" "$(gone "$cmdpid"; echo $?)"
+  assert_eq "" "$(ls "$E_TMPDIR" | grep '^sdd-loop')" "TERM runner: temp dir removed"
+}
+
+test_e2e_term_during_revise() {
+  local child
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "$(sleep_hook 'echo partial > fix.txt')"
+  bg_start
+  if ! wait_file "$E_FAKE/child.pid"; then
+    assert_true "TERM revise: fake claude started" 1
+    kill -KILL "$E_PID" 2>/dev/null
+    return
+  fi
+  child=$(cat "$E_FAKE/child.pid")
+  kill -TERM "$E_PID"
+  bg_finish
+  e2e_interrupted "TERM revise" 143 revise
+  assert_true "TERM revise: child process group gone" "$(pg_gone "$child"; echo $?)"
+  e2e_has "TERM revise: unverified note" "remaining issues = last verified findings (iteration 1); changes since revise 1 started are unverified"
+  e2e_has "TERM revise: changed path listed" "fix.txt"
+  assert_true "TERM revise: CLAUDECODE absent for revise" "$([ -e "$E_FAKE/no-claudecode" ]; echo $?)"
+}
+
+# A crashed run (SIGKILL: no trap runs) leaves its lock; the next run is refused.
+test_e2e_crash_leftover_lock() {
+  local child lock
+  e2e_setup
+  lock="$E_REPO/.git/sdd-verify-revise-loop.lock"
+  fake_hook 1 "$(sleep_hook)"
+  E_UNIT=1 bg_start --timeout 3
+  if ! wait_file "$E_FAKE/child.pid"; then
+    assert_true "crash: fake claude started" 1
+    kill -KILL "$E_PID" 2>/dev/null
+    return
+  fi
+  child=$(cat "$E_FAKE/child.pid")
+  kill -KILL "$E_PID"
+  wait "$E_PID" 2>/dev/null
+  kill -KILL -- "-$child" 2>/dev/null
+  assert_true "crash: lock left behind" "$([ -d "$lock" ]; echo $?)"
+  rm -f "$E_FAKE/claude.1.hook" "$E_FAKE/count"
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$E_RC" "crash: second run refused with exit 2"
+  assert_eq "" "$E_OUT" "crash: second run prints nothing on stdout"
+  assert_true "crash: refusal names the recovery command" "$(printf '%s' "$E_ERR" | grep -qF "rm -r $lock"; echo $?)"
+  assert_eq 0 "$E_CALLS" "crash: second run calls no claude"
+  assert_true "crash: lock still in place" "$([ -d "$lock" ]; echo $?)"
+  rm -r "$lock"
+}
+
+# A signal after the lock and traps but before SDD-LOOP-RUN: no EXIT line (stdout
+# stays empty, as for any failure before RUN), interrupted exit code, cleanup done.
+test_signal_before_run_line() {
+  local sig code tmpf r lock
+  for sig in TERM INT; do
+    if [ "$sig" = INT ] && ! int_catchable; then
+      echo "SKIP: INT is ignored in this shell; pre-RUN INT case not run" >&2
+      continue
+    fi
+    code=143; [ "$sig" = INT ] && code=130
+    e2e_setup
+    r=$E_REPO; lock="$r/.git/sdd-verify-revise-loop.lock"
+    tmpf="$TEST_ROOT/pre-run.tmpdir"; rm -f "$tmpf"
+    drive "$r" 'PATH="'"$E_BIN"':$PATH"
+      ensure_report_ignored() { echo "$TMP_DIR" > "'"$tmpf"'"; kill -'"$sig"' $$; sleep 1; return 0; }
+      main "'"$E_PLAN"'"'
+    assert_eq "$code" "$D_RC" "pre-RUN $sig: exit $code"
+    assert_eq "" "$D_OUT" "pre-RUN $sig: stdout empty (no EXIT without RUN)"
+    assert_true "pre-RUN $sig: lock removed" "$([ ! -e "$lock" ]; echo $?)"
+    assert_true "pre-RUN $sig: temp dir removed" "$([ -s "$tmpf" ] && [ ! -e "$(cat "$tmpf")" ]; echo $?)"
+  done
+}
+
+test_e2e_term_during_verify
+test_e2e_int_foreground
+test_e2e_term_during_runner
+test_e2e_term_during_revise
+test_e2e_crash_leftover_lock
+test_signal_before_run_line
+
 test_summary

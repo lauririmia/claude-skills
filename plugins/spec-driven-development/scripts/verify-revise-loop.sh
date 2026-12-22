@@ -781,7 +781,8 @@ finalize() {
     record_stop "$FIN_CODE" "$FIN_REASON" "$FIN_PHASE" "$child_rc" "$stderr_file" || FIN_CODE=2
   fi
   cleanup_resources
-  printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$FIN_CODE"
+  # Before SDD-LOOP-RUN (main sets SDD_LOOP_PRE_RUN until then) stdout stays empty.
+  [ -n "${SDD_LOOP_PRE_RUN:-}" ] || printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$FIN_CODE"
   exit "$FIN_CODE"
 }
 
@@ -796,11 +797,75 @@ _vrl_on_exit() {
   cleanup_resources
 }
 
+# _vrl_cancel_child: the wrapper's cancel path for the running child (CHILD_PID,
+# CHILD_WATCHER_PID): TERM to the child, up to SDD_LOOP_KILL_GRACE seconds for it
+# to go, then KILL its process group; then, as after any child end, TERM/KILL to
+# whatever is left of its group, and only then the watcher is killed and reaped.
+_vrl_cancel_child() {
+  local pid="${CHILD_PID:-}" wpid="${CHILD_WATCHER_PID:-}" grace polls n=0
+  [ -n "$pid" ] || return 0
+  grace="${SDD_LOOP_KILL_GRACE:-10}"
+  case "$grace" in ''|*[!0-9]*) grace=10 ;; esac
+  polls=$((10#$grace * 10))
+  kill -TERM "$pid" 2>/dev/null
+  while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "$polls" ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  kill -0 "$pid" 2>/dev/null && kill -KILL -- "-$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  _vrl_sweep_group "$pid" "$polls"
+  if [ -n "$wpid" ]; then
+    kill -TERM -- "-$wpid" 2>/dev/null
+    wait "$wpid" 2>/dev/null
+  fi
+  CHILD_PID=""
+  CHILD_WATCHER_PID=""
+  return 0
+}
+
+# _vrl_interrupt_changed: an interruption during or after a revise that no verify
+# judged: the paths changed since its pre-revise manifest, when still computable
+# (REVISE_PRE_MANIFEST, REVISE_PREHEAD); sets UNVERIFIED_CHANGED_FILE.
+_vrl_interrupt_changed() {
+  local post out
+  [ -n "${UNVERIFIED_REVISE_K:-}" ] && [ -z "${UNVERIFIED_CHANGED_FILE:-}" ] || return 0
+  [ -n "${REVISE_PRE_MANIFEST:-}" ] && [ -f "$REVISE_PRE_MANIFEST" ] && [ -d "${TMP_DIR:-}" ] || return 0
+  post="$TMP_DIR/interrupt.post"; out="$TMP_DIR/interrupt.changed"
+  write_manifest "$post" 2>/dev/null || return 0
+  manifest_changed_paths "$REVISE_PRE_MANIFEST" "$post" "${REVISE_PREHEAD:-}" 2>/dev/null \
+    | tr '\0' '\n' > "$out" || return 0
+  UNVERIFIED_CHANGED_FILE=$out
+}
+
+# _vrl_on_signal <130|143>: TERM/INT handler. Cancels the current child through the
+# wrapper, writes the iteration section if one is open, then finalize with reason
+# "interrupted" (finalize itself prints EXIT only after the RUN line). A signal
+# while finalizing is only noted by finalize; a second signal while cancelling is
+# ignored (the first one's code stands).
+_vrl_on_signal() {
+  local code="$1"
+  if [ -n "${SDD_LOOP_FINALIZING:-}" ]; then
+    finalize "$code" interrupted "${SDD_LOOP_PHASE:-lock}"
+    return 0
+  fi
+  [ -z "${SDD_LOOP_INTERRUPTING:-}" ] || return 0
+  SDD_LOOP_INTERRUPTING=$code
+  _vrl_cancel_child
+  _vrl_interrupt_changed
+  # IT_REPORTED is set but empty only while an iteration's section is still open.
+  if [ -n "${REPORT_RUN_STARTED:-}" ] && [ -n "${IT_REPORTED+x}" ] && [ -z "$IT_REPORTED" ] \
+    && declare -F _iter_report >/dev/null 2>&1; then
+    _iter_report 2>/dev/null || true
+  fi
+  finalize "$code" interrupted "${SDD_LOOP_PHASE:-lock}"
+}
+
 # install_traps: call only after the lock is acquired.
 install_traps() {
   trap '_vrl_on_exit' EXIT
-  trap 'finalize 143 "terminated (TERM)" "${SDD_LOOP_PHASE:-lock}"' TERM
-  trap 'finalize 130 "interrupted (INT)" "${SDD_LOOP_PHASE:-lock}"' INT
+  trap '_vrl_on_signal 143' TERM
+  trap '_vrl_on_signal 130' INT
 }
 
 # ---- Test commands, manual checks and the runner ----------------------------
@@ -1810,10 +1875,11 @@ EOF_D
 # iteration k+1; every stop goes through finalize and does not return.
 iteration() {
   local k="$1" d="$TMP_DIR" uuid vout verr issues errf j pre post prehead rout rerr
-  IT_REPORTED=""
   IT_SESSION=""; IT_RAW="n/a"; IT_DECISION="n/a"
   IT_BLK="$d/iter.$k.blocking.tsv"; IT_P3="$d/iter.$k.p3.tsv"
   IT_REVISE="n/a"; IT_CHANGED="$d/iter.$k.changed"; IT_TEST="n/a"
+  # Opened last, so an interruption never reports this iteration with stale values.
+  IT_REPORTED=""
   LOOP_FIXED_FILE="$d/fixed.lst"
   [ -e "$LOOP_FIXED_FILE" ] || : > "$LOOP_FIXED_FILE"
   LOOP_DISMISSED_FILE="$d/dismissed.lst"
@@ -1879,6 +1945,8 @@ iteration() {
   SDD_LOOP_PHASE=fingerprint
   write_manifest "$pre" || _iter_stop 2 "cannot fingerprint the repository before revise" fingerprint
   prehead=$(git rev-parse --verify -q HEAD 2>/dev/null)
+  REVISE_PRE_MANIFEST=$pre
+  REVISE_PREHEAD=$prehead
   SDD_LOOP_PHASE=revise
   UNVERIFIED_REVISE_K=$k
   UNVERIFIED_CHANGED_FILE=""
@@ -1952,6 +2020,9 @@ main() {
   extract_test_commands "$PLAN_ABS" || { rm -f "$DIRTY_FILE"; return 2; }
   SDD_LOOP_PHASE=lock
   acquire_lock "$PLAN_ABS" || { rm -f "$DIRTY_FILE" "$FEATURE_CMDS_FILE"; return 2; }
+  # Spec: SDD-LOOP-EXIT only "from then on" (after SDD-LOOP-RUN); a signal before
+  # it still cleans up and exits 143/130, with stdout empty.
+  SDD_LOOP_PRE_RUN=1
   install_traps
   init_run_id
   SDD_LOOP_PHASE=preflight
@@ -1980,6 +2051,7 @@ main() {
   fi
   KEYSETS_DIR=$TMP_DIR
   emit_run
+  SDD_LOOP_PRE_RUN=""
   report_run_header
   unset CLAUDECODE
   ITER=0
