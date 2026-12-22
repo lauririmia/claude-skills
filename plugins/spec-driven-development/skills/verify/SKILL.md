@@ -26,6 +26,34 @@ Pass the plan file path explicitly:
 
 If no path is provided, stop and ask: *"Please specify the plan file path, e.g. `docs/01-auth-forms-7-PLAN.md` or `docs/01-auth-forms-7-PLAN-1.md`."*
 
+## Loop mode
+
+Loop mode is entered only when the arguments are exactly `<plan-path> --loop` (two whitespace-separated tokens, `--loop` last). It is used by `scripts/verify-revise-loop.sh`, which runs this skill non-interactively and parses its output. With any other arguments, ignore this section: the manual flow below is unchanged.
+
+In loop mode:
+
+- **Steps 1-5 run as usual**, including the Step 5 report. The skill is non-interactive, so every point where it would ask the user becomes a final `SDD-LOOP-VERDICT: ERROR <reason>` line instead (no question to the user): the base branch cannot be determined (Step 1b), a subagent dispatch failed or is unavailable or the review is incomplete (Step 2), or Codex is unavailable, exits non-zero or times out (Step 3). Stop at that point; no `SDD-LOOP-ISSUE:` lines are emitted for an ERROR.
+- **Step 6 and Step 7 are skipped.** The script owns the `## Verification` section of the issue log, and there is no finalize offer.
+- **The skill must not modify** any tracked or untracked file, other than the Step 1b `git add -N` registrations. The script verifies this and aborts the loop otherwise. Do not fix anything.
+- **Marker lines.** The markers must be in the FINAL assistant message (the script reads only the last message), each on its own line starting at column 0, outside any code fence, after the usual report:
+  1. `SDD-LOOP-BASE: <branch> <commit>` exactly once: the base branch name and the full commit hash of the base that Step 1b resolved and the review used (`git rev-parse <base>`). Omit it only for an ERROR verdict that occurred before the base was determined.
+  2. One `SDD-LOOP-ISSUE: <n> <TYPE> <key> <title>` line per issue from Steps 2-4 regardless of verdict (including Codex findings), numbered `1, 2, ...` in order as canonical decimals (no leading zeros, no gaps). No cap on the number of issues, unlike the report.
+  3. `SDD-LOOP-VERDICT: PASS`, `SDD-LOOP-VERDICT: REVISE`, or `SDD-LOOP-VERDICT: ERROR <reason>` as the very last non-empty line of the message, exactly once, with nothing after it. PASS and REVISE are decided as in Step 5; the script makes the blocking decision. A PASS may carry only P3 issue lines; any PLAN, DOD, P0, P1 or P2 issue requires REVISE. The `<reason>` of an ERROR must be a single line in English.
+- **No other `SDD-LOOP-` lines.** No other line in the final message may start with `SDD-LOOP-`; when quoting a marker, indent it or put it in inline code (the script treats any column-0 `SDD-LOOP-` line that is not a valid marker as a protocol error).
+- **`<TYPE>`** is one of: `PLAN` (a Step 2 plan-compliance issue), `DOD` (an unchecked Step 4 item), or `P0`, `P1`, `P2`, `P3` (a Codex finding, copying its `[P<n>]` priority).
+- **`<key>`** is a single token with no spaces: for Codex the file path from `— path:lines` (lines dropped, `unknown` if absent); for DOD the item label with spaces replaced by `-`; for PLAN the affected file path, or `plan` if none. Every byte outside `[A-Za-z0-9._/-]` must be percent-encoded (`%XX`, two UPPERCASE hex digits per byte, UTF-8 bytes for non-ASCII); the key is never empty.
+- **`<title>`** is a short single-line description in English, non-empty, even though the dialogue and report are in Romanian.
+
+Example (final lines of the message):
+
+```
+SDD-LOOP-BASE: main 0123456789abcdef0123456789abcdef01234567
+SDD-LOOP-ISSUE: 1 PLAN src/auth/login.sh Task 3 token expiry is not implemented
+SDD-LOOP-ISSUE: 2 DOD Linting-and-formatting-pass Linting and formatting pass is unchecked
+SDD-LOOP-ISSUE: 3 P1 src/auth/login.sh Unquoted variable breaks on paths with spaces
+SDD-LOOP-VERDICT: REVISE
+```
+
 ## Feature ID Prefix
 
 Every file under `docs/` for a feature shares one `<feature-id>`. This skill reuses the SAME `<feature-id>` parsed from the plan filename (Step 1) when it locates `ISSUE-N-LOG.md` (Step 6) or the feature's `SPEC.md` (Hard Rules) — never a different id.
@@ -149,7 +177,7 @@ If the verdict is REVISE, list exactly what needs to be fixed. Do NOT fix anythi
 
 ### Step 6 — Update issue log
 
-Only if the plan file is `docs/<feature-id>-<idea-slug>-<file-id>-PLAN-N.md` (an issue-derived plan):
+In loop mode this step is skipped. Only if the plan file is `docs/<feature-id>-<idea-slug>-<file-id>-PLAN-N.md` (an issue-derived plan):
 
 1. Check whether an `ISSUE-N-LOG.md` exists for this feature — same `<feature-id>` as the plan file read in Step 1. Locate it with **Algorithm B**: glob `docs/<feature-id>-<idea-slug>-*-ISSUE-N-LOG.md`. If more than one result appears, use the one with the highest file-id.
 2. If it does not exist, do not create one — just include a note in the consolidated report (Step 5's output, as presented to the user) that the expected log was missing (log creation is `sdd:implement`'s job, not this skill's).
@@ -162,7 +190,7 @@ Only if the plan file is `docs/<feature-id>-<idea-slug>-<file-id>-PLAN-N.md` (an
 
 ### Step 7 — Offer merge and cleanup (PASS only)
 
-Only when the verdict is PASS, ask the user:
+In loop mode this step is skipped. Only when the verdict is PASS, ask the user:
 
 > *"The implementation is validated. Would you like `sdd:finalize` to merge and clean up?"*
 > - **Yes** — invoke `sdd:finalize` to commit any pending changes and handle merge into main and branch/worktree cleanup.

@@ -11,6 +11,7 @@ trap cleanup_test_root EXIT
 IMPLEMENT="$SKILLS_DIR/implement/SKILL.md"
 REVISE="$SKILLS_DIR/revise/SKILL.md"
 PLAN="$SKILLS_DIR/plan/SKILL.md"
+VERIFY="$SKILLS_DIR/verify/SKILL.md"
 
 # Strings both test-loop skills must contain (fixed-string match).
 REQUIRED_STRINGS=(
@@ -89,10 +90,66 @@ test_plan_override_9() {
   assert_true "plan has an OVERRIDE 9 block" $?
 
   local s
-  for s in "single-line" "non-interactive" "manual checks" "exit 0" "! grep"; do
+  for s in "single-line" "non-interactive" "manual checks" "exit 0" "! grep" \
+           "exactly one" "single line" "backtick-delimited" "continuation" "## Manual verification" "exactly one command"; do
     printf '%s\n' "$block" | grep -qF -- "$s"
     assert_true "plan OVERRIDE 9 contains '$s'" $?
   done
+}
+
+test_verify_loop_mode() {
+  local s
+  for s in "<plan-path> --loop" "SDD-LOOP-BASE:" "SDD-LOOP-ISSUE:" "SDD-LOOP-VERDICT:" \
+           "ERROR" "PLAN" "DOD" "P0" "P1" "P2" "P3" "percent-encoded" \
+           "skipped" "must not modify"; do
+    grep -qF -- "$s" "$VERIFY"
+    assert_true "verify/SKILL.md contains '$s'" $?
+  done
+  grep -qF -- "Loop mode" "$VERIFY"
+  assert_true "verify/SKILL.md has a Loop mode section" $?
+  # Manual-mode Step 7 wording must stay unchanged.
+  grep -qF -- 'The implementation is validated. Would you like `sdd:finalize` to merge and clean up?' "$VERIFY"
+  assert_true "verify/SKILL.md keeps the manual finalize-offer sentence" $?
+  for s in "regardless of verdict" "PASS may carry only P3" "other line in the final message may start with" \
+           "single line in English" "UPPERCASE hex"; do
+    grep -qF -- "$s" "$VERIFY"
+    assert_true "verify/SKILL.md loop mode contains '$s'" $?
+  done
+  grep -qF -- "A PASS has no issue lines" "$VERIFY"
+  assert_false "verify/SKILL.md no longer says a PASS has no issue lines" $?
+}
+
+test_revise_loop_mode() {
+  local s
+  for s in "--loop" "SDD-LOOP-DISPOSITION:" "SDD-LOOP-REVISED:" "FIXED|NOT_REAL" \
+           "P3" "does not touch" "## Verification" "## What was built" \
+           "Steps 3 and 4 are replaced" "SDD-LOOP-REVISED: ERROR"; do
+    grep -qF -- "$s" "$REVISE"
+    assert_true "revise/SKILL.md contains '$s'" $?
+  done
+  grep -qF -- "Loop mode" "$REVISE"
+  assert_true "revise/SKILL.md has a Loop mode section" $?
+  for s in "other line in the final message may start with" "Step 3's test runner"; do
+    grep -qF -- "$s" "$REVISE"
+    assert_true "revise/SKILL.md loop mode contains '$s'" $?
+  done
+  grep -qF -- "Do not run any tests" "$REVISE"
+  assert_false "revise/SKILL.md loop mode no longer forbids all tests" $?
+}
+
+test_refine_skill() {
+  local f="$SKILLS_DIR/refine/SKILL.md" s
+  [ -f "$f" ]
+  assert_true "refine/SKILL.md exists" $?
+  grep -qx -- "name: refine" "$f"
+  assert_true "refine/SKILL.md has frontmatter name: refine" $?
+  for s in "--max" "[A-Za-z0-9._/-]+" "bypassPermissions" "trusted" "run_in_background" "120" \
+           "SDD-LOOP-RUN:" "SDD-LOOP-EXIT:" "## Run" "SIGKILL" "lock" "Romanian"; do
+    grep -qF -- "$s" "$f"
+    assert_true "refine/SKILL.md contains '$s'" $?
+  done
+  grep -qiF -- "does not finalize, merge or push" "$f"
+  assert_true "refine/SKILL.md states no finalize/merge/push" $?
 }
 
 test_loop_skill "$IMPLEMENT" "implement/SKILL.md"
@@ -103,5 +160,8 @@ test_revise_persists_resolved_test_commands
 test_plan_override_9
 test_implement_fix_stall_asks_user
 test_verification_nonzero_success_not_copied
+test_verify_loop_mode
+test_revise_loop_mode
+test_refine_skill
 
 test_summary
