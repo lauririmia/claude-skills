@@ -18,7 +18,7 @@ assert_eq "$h1" "$h2" "hash_session_id is deterministic"
 # ensure_lock_dir creates dir with 700 perms
 ensure_lock_dir
 assert_true "ensure_lock_dir succeeds" $?
-perms=$(stat -f %Lp "$LOCK_DIR" 2>/dev/null || stat -c %a "$LOCK_DIR" 2>/dev/null)
+perms=$(stat -c %a "$LOCK_DIR" 2>/dev/null || stat -f %Lp "$LOCK_DIR" 2>/dev/null)
 assert_eq "700" "$perms" "LOCK_DIR has 700 perms"
 
 # try_claim succeeds first time, fails second time for same key
@@ -28,10 +28,10 @@ try_claim "key-1"; assert_false "try_claim fails second time (already claimed)" 
 
 # mark_claim always succeeds/overwrites even if a lock already exists
 try_claim "key-2"
-mtime_before=$(stat -f %m "$(lock_path_for key-2)" 2>/dev/null || stat -c %Y "$(lock_path_for key-2)" 2>/dev/null)
+mtime_before=$(stat -c %Y "$(lock_path_for key-2)" 2>/dev/null || stat -f %m "$(lock_path_for key-2)" 2>/dev/null)
 sleep 1
 mark_claim "key-2"
-mtime_after=$(stat -f %m "$(lock_path_for key-2)" 2>/dev/null || stat -c %Y "$(lock_path_for key-2)" 2>/dev/null)
+mtime_after=$(stat -c %Y "$(lock_path_for key-2)" 2>/dev/null || stat -f %m "$(lock_path_for key-2)" 2>/dev/null)
 [ "$mtime_after" -ge "$mtime_before" ]; assert_true "mark_claim refreshes mtime on existing lock" $?
 
 # has_active_lock reflects existence

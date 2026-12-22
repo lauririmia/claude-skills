@@ -38,7 +38,7 @@ cleanup_stale_locks() {
   for f in "$LOCK_DIR"/*.lock; do
     [ -e "$f" ] || continue
     local mtime now
-    mtime=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null) || { echo "Telegram: stat failed on $f, skipping" >&2; continue; }
+    mtime=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || { echo "Telegram: stat failed on $f, skipping" >&2; continue; }
     now=$(date +%s)
     [ "$((now - mtime))" -gt "$LOCK_TTL" ] && rm -f "$f"
   done
