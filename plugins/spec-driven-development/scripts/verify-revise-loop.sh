@@ -11,6 +11,7 @@
 # Bash 3.2-compatible; works on Linux and macOS. Sourceable: main runs only when
 # the file is executed, not when it is sourced (tests source it).
 
+SDD_LOOP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SDD_LOOP_DEFAULT_MAX=10
 SDD_LOOP_DEFAULT_TIMEOUT=30
 SDD_LOOP_DEFAULT_TEST_TIMEOUT=60
@@ -107,6 +108,150 @@ parse_args() {
     echo "error: no plan file given" >&2
     return 2
   fi
+  return 0
+}
+
+# _vrl_err <message>: print "error: <message>" to stderr and return 2.
+_vrl_err() {
+  echo "error: $1" >&2
+  return 2
+}
+
+# validate_plan_path <arg>: sets PLAN_ABS (canonical absolute path) and PLAN_REL
+# (path relative to the worktree root). Must run from the original cwd, before
+# any cd. Returns 0, or 2 with the reason on stderr.
+validate_plan_path() {
+  local LC_ALL=C
+  local arg="${1:-}" top target link dir base n=0
+  [ -n "$arg" ] || { _vrl_err "empty plan path"; return 2; }
+  case "$arg" in
+    *[!A-Za-z0-9._/-]*)
+      _vrl_err "plan path '$arg' contains characters outside [A-Za-z0-9._/-]"; return 2 ;;
+  esac
+  top=$(git rev-parse --show-toplevel 2>/dev/null) && top=$(cd "$top" && pwd -P) \
+    || { _vrl_err "not inside a git worktree"; return 2; }
+  # Follow a symlinked plan file by hand (no realpath/readlink -f on macOS).
+  target="$arg"
+  while [ -L "$target" ]; do
+    n=$((n + 1))
+    [ "$n" -le 40 ] || { _vrl_err "too many symlink levels in plan path '$arg'"; return 2; }
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target="$link" ;;
+      *) target="$(dirname "$target")/$link" ;;
+    esac
+  done
+  [ -f "$target" ] || { _vrl_err "plan '$arg' is not a regular file"; return 2; }
+  [ -r "$target" ] || { _vrl_err "plan '$arg' is not readable"; return 2; }
+  dir=$(cd "$(dirname "$target")" 2>/dev/null && pwd -P) \
+    || { _vrl_err "cannot resolve the directory of plan '$arg'"; return 2; }
+  base=$(basename "$target")
+  PLAN_ABS="$dir/$base"
+  case "$PLAN_ABS" in
+    "$top"/*) ;;
+    *) _vrl_err "plan '$arg' is outside the current worktree"; PLAN_ABS=""; return 2 ;;
+  esac
+  PLAN_REL="${PLAN_ABS#"$top"/}"
+  case "$PLAN_REL" in
+    *[!A-Za-z0-9._/-]*)
+      _vrl_err "plan path '$PLAN_REL' contains characters outside [A-Za-z0-9._/-]"
+      PLAN_ABS=""; PLAN_REL=""; return 2 ;;
+  esac
+  if ! [[ "$base" =~ ^[0-9A-Za-z._-]+-[0-9]+-PLAN(-[0-9]+)?\.md$ ]]; then
+    _vrl_err "plan name '$base' does not match <feature-id>-<slug>-<file-id>-PLAN.md or ...-PLAN-<N>.md"
+    PLAN_ABS=""; PLAN_REL=""; return 2
+  fi
+  return 0
+}
+
+# resolve_review_base: prints "<name> <commit>" using sdd:verify's Step 1b
+# algorithm (origin/HEAD without the origin/ prefix, else main, else master;
+# always a local branch). Returns 2 with a reason on stderr if none resolves.
+resolve_review_base() {
+  local ref name commit candidate_origin=""
+  if ref=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null); then
+    candidate_origin="${ref#origin/}"
+  fi
+  for name in "$candidate_origin" main master; do
+    [ -n "$name" ] || continue
+    if commit=$(git rev-parse --verify -q "refs/heads/$name^{commit}" 2>/dev/null); then
+      printf '%s %s\n' "$name" "$commit"
+      return 0
+    fi
+  done
+  _vrl_err "cannot determine the review base branch (no origin/HEAD, main or master)"
+  return 2
+}
+
+# check_repo_state: sets REPO_ROOT, BRANCH, START_HEAD, BASE_NAME, BASE_COMMIT and
+# DIRTY_FILE (a temp file listing the initially dirty paths, one per line; the
+# caller removes it), then cds to REPO_ROOT. Returns 0, or 2 with the reason.
+check_repo_state() {
+  local base
+  REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) \
+    || { _vrl_err "not inside a git worktree"; return 2; }
+  BRANCH=$(git symbolic-ref -q --short HEAD 2>/dev/null) \
+    || { _vrl_err "HEAD is detached; check out a named branch"; return 2; }
+  START_HEAD=$(git rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null) \
+    || { _vrl_err "branch '$BRANCH' has no commits (unborn branch)"; return 2; }
+  base=$(resolve_review_base) || return 2
+  BASE_NAME="${base% *}"
+  BASE_COMMIT="${base#* }"
+  case "$BRANCH" in
+    main|master)
+      _vrl_err "refusing to run on branch '$BRANCH'"; return 2 ;;
+  esac
+  if [ "$BRANCH" = "$BASE_NAME" ]; then
+    _vrl_err "current branch '$BRANCH' is the review base branch"
+    return 2
+  fi
+  if [ -n "$(git ls-files -u 2>/dev/null)" ]; then
+    _vrl_err "the index has unresolved merge conflicts"
+    return 2
+  fi
+  DIRTY_FILE=$(mktemp "${TMPDIR:-/tmp}/sdd-loop-dirty.XXXXXX") \
+    || { _vrl_err "cannot create a temp file"; return 2; }
+  git status --porcelain=v1 --untracked-files=all 2>/dev/null | cut -c4- > "$DIRTY_FILE"
+  cd "$REPO_ROOT" || { _vrl_err "cannot cd to '$REPO_ROOT'"; return 2; }
+  return 0
+}
+
+# check_submodules_clean: no initialized submodule may be dirty. Returns 0, or 2
+# naming the submodule path on stderr. Uninitialized submodules are allowed.
+check_submodules_clean() {
+  local top status gitlinks p dirty
+  top=$(git rev-parse --show-toplevel 2>/dev/null) \
+    || { _vrl_err "not inside a git worktree"; return 2; }
+  status=$(git -C "$top" status --porcelain=v1 --ignore-submodules=none 2>/dev/null | cut -c4-)
+  gitlinks=$(git -C "$top" ls-files -s 2>/dev/null | grep '^160000 ' | cut -f2)
+  if [ -n "$gitlinks" ]; then
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      if printf '%s\n' "$status" | grep -qxF -- "$p"; then
+        _vrl_err "submodule '$p' is dirty"
+        return 2
+      fi
+    done <<EOF
+$gitlinks
+EOF
+  fi
+  dirty=$(git -C "$top" submodule foreach --recursive --quiet \
+    'if [ -n "$(git status --porcelain 2>/dev/null)" ]; then echo "$displaypath"; fi' 2>/dev/null | head -n 1)
+  if [ -n "$dirty" ]; then
+    _vrl_err "submodule '$dirty' is dirty"
+    return 2
+  fi
+  return 0
+}
+
+# check_tools: claude, codex and git on PATH, and run-tests.sh next to this script.
+check_tools() {
+  local t
+  for t in claude codex git; do
+    command -v "$t" >/dev/null 2>&1 || { _vrl_err "required tool '$t' not found on PATH"; return 2; }
+  done
+  [ -f "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" ] \
+    || { _vrl_err "run-tests.sh not found next to the script ($SDD_LOOP_SCRIPT_DIR)"; return 2; }
   return 0
 }
 
