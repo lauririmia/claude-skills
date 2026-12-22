@@ -52,7 +52,7 @@
 - Produces (helpers, used by every later test): `assert_eq expected actual msg`, `assert_true msg rc`, `assert_false msg rc`, `test_summary` (prints counts, returns 1 if any failure) — same shape as `plugins/telegram/scripts/tests/test_helpers.sh`; plus `mk_repo` → echoes the path of a fresh temp dir with `git init -q` done; `run_runner <dir> <cmdfile>` → runs `bash "$RUNNER" "$cmdfile"` from `<dir>` with a per-test `TMPDIR`, setting globals `R_OUT` (stdout) and `R_RC` (exit code).
 - Produces (runner internals for Task 2): after validation, arrays `PH_A_CMDS` (Phase A commands in order, duplicates removed) and `FULL_CMD`; function `fail_pre <reason>` printing `ERROR: <reason>` + `VERDICT: ERROR` and exiting 3.
 
-- [ ] **Step 0: Bring the branch up to date** — `git merge main` (the branch only holds docs; main carries sdd 1.9.19). Expected: clean merge.
+- [ ] **Step 0: Bring the branch up to date** — `git merge main` (the branch only holds docs; main carries sdd 1.9.19). Expected: clean merge. (Revision: this step was skipped during implementation and done during revise instead; by then `plugin.json` conflicted with main's 1.9.19 and was resolved to the branch's 1.9.20.)
 - [ ] **Step 1: Write the failing tests** in `run-tests.test.sh` (each builds its own commands file and repo):
   - `missing commands file` → `R_RC=3`, stdout is exactly two lines, second is `VERDICT: ERROR`.
   - `no full: line`, `two full: lines`, `unknown prefix (setup: x)`, `empty command (feature:   )` → each `R_RC=3`, and a marker command (`feature: touch "$MARK"`) placed before the bad line was not executed (`[ ! -e "$MARK" ]`).
