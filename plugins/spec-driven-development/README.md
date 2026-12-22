@@ -8,7 +8,7 @@ A plugin of Claude Code skills for hardening plans and designs before writing co
 design → ideate → spec → prd → plan → implement → verify ⇄ revise → finalize
 ```
 
-`verify` and `revise` loop: a REVISE verdict from `verify` hands off to `revise`, which fixes confirmed issues and recommends re-running `verify`.
+`verify` and `revise` loop: a REVISE verdict from `verify` hands off to `revise`, which fixes confirmed issues and recommends re-running `verify`. `refine` automates this cycle unattended (see below).
 
 ### Feature ID Prefix
 
@@ -37,7 +37,14 @@ It exists purely for grouping: the slug alone — never `<feature-id>` — is wh
 | `implement` | Executes a plan file step by step, verifies all tests pass |
 | `verify` | Reviews implementation against its plan — produces `PASS` or `REVISE` verdict |
 | `revise` | Confirms and fixes issues from a `REVISE` verdict — updates plan/log, adds tests, fixes code, re-runs the suite |
+| `refine` | Runs the verify/revise loop unattended via `scripts/verify-revise-loop.sh` until the plan verifies cleanly or the loop must stop — `/sdd:refine <plan> [--max N]` |
 | `finalize` | Commits pending changes and guides the merge/PR flow |
+
+## Unattended Verify/Revise Loop
+
+`scripts/verify-revise-loop.sh <plan> [--max N] [--timeout MIN] [--test-timeout MIN]` runs `sdd:verify` and `sdd:revise` repeatedly, each in a fresh `claude -p` call, until the plan verifies cleanly or the loop must stop. `/sdd:refine` is the skill front-end for it. Both `verify` and `revise` support a `--loop` mode (`/sdd:verify <plan> --loop`, `/sdd:revise --loop`) that the script uses for non-interactive runs.
+
+**Warning:** every child `claude` call runs with `--permission-mode bypassPermissions`, so it can run any command and edit any file without asking. Use the loop only on trusted repositories and trusted plans.
 
 ## Codex Review Loop (Act 2) — Prerequisites
 

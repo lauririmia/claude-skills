@@ -32,4 +32,5 @@ for t in plugins/*/scripts/tests/test_*.sh plugins/*/scripts/tests/*.test.sh; do
 ```
 
 - `plugins/spec-driven-development/scripts/tests/run-tests.test.sh` tests `scripts/run-tests.sh`, the runner that `sdd:implement` and `sdd:revise` use to run a plan's tests.
+- `plugins/spec-driven-development/scripts/tests/verify-revise-loop.test.sh` tests `scripts/verify-revise-loop.sh`, the unattended verify/revise loop behind `sdd:refine` (uses stub `claude`/`codex`, no real model calls).
 - `plugins/spec-driven-development/scripts/tests/skill-text.test.sh` greps the `implement`, `revise` and `plan` skill texts for required wording. When you change those skills, keep it passing.
