@@ -1667,4 +1667,300 @@ test_decide_blocking
 test_repetition
 test_validate_revise
 
+
+# ---- Task 10: iteration engine and main (end to end, fake claude) ---------------
+
+# e2e_setup [feature-segments]: a loop repo with docs/01-x-3-PLAN.md committed.
+# Sets E_REPO, E_FAKE (stub state dir), E_BIN, E_PLAN, E_BASE, E_REPORT_FILE.
+e2e_setup() {
+  local feat="${1:-\`true\`}"
+  E_REPO=$(mk_loop_repo)
+  E_FAKE=$(mktemp -d "$TEST_ROOT/fake.XXXXXX")
+  E_BIN="$E_FAKE/bin"
+  make_fake_bin "$E_BIN"
+  E_PLAN=docs/01-x-3-PLAN.md
+  printf '# Plan\n\n## Test Commands\n\n- **Feature tests:** %s\n- **Full suite:** `true`\n\n## Manual verification\n\n- look at the output\n' "$feat" > "$E_REPO/$E_PLAN"
+  ( cd "$E_REPO" && git add -A && git commit -q -m plan ) >/dev/null 2>&1
+  E_BASE="main $(git -C "$E_REPO" rev-parse main)"
+  E_REPORT_FILE="$E_REPO/01-x-3-PLAN-VERIFY.md"
+}
+# fake_out <n> <printf-%b text> [rc]: what claude call <n> prints and its exit code.
+fake_out() {
+  printf '%b' "$2" > "$E_FAKE/claude.$1.out"
+  [ -z "${3:-}" ] || printf '%s' "$3" > "$E_FAKE/claude.$1.rc"
+}
+# fake_hook <n> <bash code>: run by claude call <n> (from the repo root) before it prints.
+fake_hook() { printf '%s\n' "$2" > "$E_FAKE/claude.$1.hook"; }
+# v_pass / v_revise <issue lines>: verify responses.
+v_pass() { printf 'review text\nSDD-LOOP-BASE: %s\nSDD-LOOP-VERDICT: PASS\n' "$E_BASE"; }
+v_revise() { printf 'review text\nSDD-LOOP-BASE: %s\n%b\nSDD-LOOP-VERDICT: REVISE\n' "$E_BASE" "$1"; }
+# e2e_run [args...]: runs the script on E_PLAN. Sets E_OUT, E_ERR, E_RC, E_CALLS,
+# E_REPORT (report text), E_LOG (argv log). E_UNIT sets SDD_LOOP_TIME_UNIT.
+e2e_run() {
+  E_OUT=$(cd "$E_REPO" && PATH="$E_BIN:$PATH" SDD_LOOP_FAKE_DIR="$E_FAKE" \
+    SDD_LOOP_FAKE_LOG="$E_FAKE/argv.log" SDD_LOOP_KILL_GRACE=1 \
+    SDD_LOOP_TIME_UNIT="${E_UNIT:-}" CLAUDECODE=1 \
+    bash "$SCRIPT" "$E_PLAN" "$@" 2>"$E_FAKE/stderr")
+  E_RC=$?
+  E_ERR=$(cat "$E_FAKE/stderr")
+  E_CALLS=$(cat "$E_FAKE/count" 2>/dev/null || echo 0)
+  E_REPORT=$(cat "$E_REPORT_FILE" 2>/dev/null)
+  E_LOG=$(cat "$E_FAKE/argv.log" 2>/dev/null)
+}
+# e2e_has <label> <fixed string>: assert the report contains the string.
+e2e_has() { assert_true "$1" "$(printf '%s\n' "$E_REPORT" | grep -qF -- "$2"; echo $?)"; }
+# e2e_stop <label> <reason>: assert the stop record names the reason.
+e2e_stop() { e2e_has "$1: stop record" "### Stop: \`$2\`"; }
+# e2e_protocol <label>: exactly one RUN and one EXIT line on stdout, EXIT code matches.
+e2e_protocol() {
+  local runid
+  assert_eq 2 "$(printf '%s\n' "$E_OUT" | grep -c .)" "$1: stdout has exactly two lines"
+  assert_true "$1: RUN line" "$(printf '%s\n' "$E_OUT" | sed -n 1p | grep -qE "^SDD-LOOP-RUN: [^ ]+ .*01-x-3-PLAN-VERIFY\.md$"; echo $?)"
+  runid=$(printf '%s\n' "$E_OUT" | sed -n 1p | cut -d' ' -f2)
+  assert_eq "SDD-LOOP-EXIT: $runid $E_RC" "$(printf '%s\n' "$E_OUT" | sed -n 2p)" "$1: EXIT line"
+  e2e_has "$1: run section" "## Run $runid"
+}
+
+test_e2e_pass_first_iteration() {
+  local pd sid
+  e2e_setup
+  fake_out 1 "$(v_pass)"
+  fake_hook 1 '[ -z "${CLAUDECODE+x}" ] && touch "$SDD_LOOP_FAKE_DIR/no-claudecode"; [ -t 0 ] || touch "$SDD_LOOP_FAKE_DIR/stdin-not-tty"'
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e pass: exit 0"
+  assert_eq 1 "$E_CALLS" "e2e pass: one claude call"
+  e2e_protocol "e2e pass"
+  e2e_has "e2e pass: iteration section" "### Iteration 1"
+  e2e_has "e2e pass: test result" "VERDICT: PASS"
+  e2e_has "e2e pass: manual checks listed" "look at the output"
+  assert_true "e2e pass: CLAUDECODE unset for claude" "$([ -e "$E_FAKE/no-claudecode" ]; echo $?)"
+  pd=$(cd "$TESTS_DIR/../.." && pwd -P)
+  sid=$(printf '%s\n' "$E_LOG" | sed -n 1p | sed 's/^-p --session-id \([^ ]*\) .*/\1/')
+  assert_true "e2e pass: session id is a uuid" "$(_vrl_uuid_ok "$sid"; echo $?)"
+  assert_eq "-p --session-id $sid --plugin-dir $pd --permission-mode bypassPermissions --output-format text /sdd:verify $E_PLAN --loop" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 1p)" "e2e pass: exact verify command line"
+  e2e_has "e2e pass: session id in report" "$sid"
+  assert_true "e2e pass: lock released" "$([ ! -e "$E_REPO/.git/sdd-verify-revise-loop.lock" ]; echo $?)"
+}
+
+test_e2e_revise_then_pass() {
+  local pd sid
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug\nSDD-LOOP-ISSUE: 2 P3 src/b.sh a nit')"
+  fake_hook 2 'echo fixed > fix.txt'
+  fake_out 2 'fixed it\nSDD-LOOP-DISPOSITION: 1 FIXED repaired the bug\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e revise->pass: exit 0"
+  assert_eq 3 "$E_CALLS" "e2e revise->pass: verify, revise, verify"
+  e2e_protocol "e2e revise->pass"
+  e2e_has "e2e revise->pass: iteration 1" "### Iteration 1"
+  e2e_has "e2e revise->pass: iteration 2" "### Iteration 2"
+  e2e_has "e2e revise->pass: changed path" "fix.txt"
+  e2e_has "e2e revise->pass: P3 listed" "a nit"
+  pd=$(cd "$TESTS_DIR/../.." && pwd -P)
+  sid=$(printf '%s\n' "$E_LOG" | sed -n 1p | sed 's/^-p --session-id \([^ ]*\) .*/\1/')
+  assert_eq "-p --resume $sid --plugin-dir $pd --permission-mode bypassPermissions --output-format text /sdd:revise --loop" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 2p)" "e2e revise->pass: exact revise command line, same uuid"
+  assert_false "e2e revise->pass: second verify has a new session id" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 3p | grep -qF -- "$sid"; echo $?)"
+}
+
+test_e2e_max_iterations() {
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  e2e_run --max 1
+  assert_eq 1 "$E_RC" "e2e max: exit 1"
+  assert_eq 1 "$E_CALLS" "e2e max: no revise call"
+  e2e_stop "e2e max" "max iterations"
+  e2e_protocol "e2e max"
+}
+
+test_e2e_repetition() {
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 'echo one > fix.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh still a bug')"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e repeat: exit 1"
+  assert_eq 3 "$E_CALLS" "e2e repeat: stops before the second revise"
+  e2e_stop "e2e repeat" "suspected repetition (same blocking keys as iteration 1)"
+  # oscillation: {a} {b} {a}
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 'echo one > fix.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P2 src/b.sh b bug')"
+  fake_hook 4 'echo two > fix.txt'
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 5 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug again')"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e oscillation: exit 1"
+  assert_eq 5 "$E_CALLS" "e2e oscillation: five calls"
+  e2e_stop "e2e oscillation" "suspected repetition (same blocking keys as iteration 1)"
+}
+
+test_e2e_no_confirmed_defects() {
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug\nSDD-LOOP-ISSUE: 2 DOD tests-pass dod item')"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 NOT_REAL works as designed\nSDD-LOOP-DISPOSITION: 2 NOT_REAL already covered\nSDD-LOOP-REVISED: 0 2 2\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e not real: exit 1"
+  e2e_stop "e2e not real" "no confirmed defects"
+  e2e_has "e2e not real: label" "dismissed by investigation, pending developer decision"
+  e2e_has "e2e not real: reason 1" "works as designed"
+  e2e_has "e2e not real: reason 2" "already covered"
+  e2e_protocol "e2e not real"
+}
+
+test_e2e_no_progress() {
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED claimed\nSDD-LOOP-REVISED: 1 0 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e no progress: exit 1"
+  assert_eq 2 "$E_CALLS" "e2e no progress: no further verify"
+  e2e_stop "e2e no progress" "no progress"
+}
+
+test_e2e_tests_fail_after_revise() {
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`false\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e tests fail after revise: exit 1"
+  assert_eq 2 "$E_CALLS" "e2e tests fail after revise: no further verify"
+  e2e_stop "e2e tests fail after revise" "tests failing after revise"
+  e2e_has "e2e tests fail after revise: unverified note" "changes since revise 1 started are unverified"
+  e2e_has "e2e tests fail after revise: runner verdict" "VERDICT: FAIL"
+}
+
+test_e2e_final_gate_fail() {
+  e2e_setup '`false`'
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e gate fail: exit 1"
+  e2e_stop "e2e gate fail" "verify found no blocking issues but tests fail"
+  # REVISE with P3 only also goes to the gate
+  e2e_setup '`false`'
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P3 src/a.sh nit')"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e gate fail (P3 only): exit 1"
+  assert_eq 1 "$E_CALLS" "e2e gate fail (P3 only): no revise"
+}
+
+test_e2e_tests_modify_repo() {
+  e2e_setup '`touch generated.txt`'
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e tests modify repo: exit 2"
+  e2e_stop "e2e tests modify repo" "tests modified the repository"
+}
+
+test_e2e_verify_errors() {
+  e2e_setup
+  fake_out 1 "$(v_pass)" 3
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e verify non-zero exit: 2"
+  e2e_protocol "e2e verify non-zero exit"
+  e2e_setup
+  fake_out 1 'SDD-LOOP-VERDICT: ERROR codex unavailable\n'
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e verify ERROR: 2"
+  e2e_has "e2e verify ERROR: reason in report" "codex unavailable"
+  e2e_setup
+  fake_out 1 'review\nSDD-LOOP-VERDICT: PASS\n'
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e verify protocol error (no BASE): 2"
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh bug')"
+  fake_hook 1 'echo x > touched.txt'
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e verify modified a file: 2"
+  assert_eq 1 "$E_CALLS" "e2e verify modified a file: no revise"
+  e2e_stop "e2e verify modified a file" "verify modified the implementation"
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh bug')"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n' 1
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e revise non-zero exit: 2"
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh bug')"
+  fake_out 2 'SDD-LOOP-REVISED: ERROR cannot reproduce\n'
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e revise ERROR: 2"
+  e2e_has "e2e revise ERROR: reason in report" "cannot reproduce"
+}
+
+test_e2e_timeouts() {
+  e2e_setup
+  fake_hook 1 'sleep 8'
+  fake_out 1 "$(v_pass)"
+  E_UNIT=1 e2e_run --timeout 1
+  assert_eq 2 "$E_RC" "e2e verify timeout: 2"
+  e2e_has "e2e verify timeout: reason" "timed out"
+  e2e_protocol "e2e verify timeout"
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh bug')"
+  fake_hook 2 'echo partial > fix.txt; sleep 8'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  E_UNIT=1 e2e_run --timeout 1
+  assert_eq 2 "$E_RC" "e2e revise timeout: 2"
+  e2e_has "e2e revise timeout: reason" "timed out"
+  e2e_has "e2e revise timeout: unverified note" "changes since revise 1 started are unverified"
+  e2e_has "e2e revise timeout: changed path" "fix.txt"
+}
+
+test_e2e_feature_commands() {
+  e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`echo added\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e Feature command added: accepted, exit 0"
+  e2e_setup '`true`, `echo two`'
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e Feature command removed: 2"
+  assert_eq 2 "$E_CALLS" "e2e Feature command removed: no further call"
+}
+
+test_e2e_preflight_failure_no_run_line() {
+  e2e_setup
+  git -C "$E_REPO" checkout -q main
+  e2e_run
+  assert_eq 2 "$E_RC" "e2e preflight: exit 2"
+  assert_eq "" "$E_OUT" "e2e preflight: nothing on stdout"
+  assert_eq 0 "$E_CALLS" "e2e preflight: no claude call"
+}
+
+# A report write failure while recording the stop forces exit 2.
+test_finalize_stop_record_failure() {
+  local r
+  r=$(mk_loop_repo); : > "$r/dirty.lst"
+  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header; cp "$REPORT_PATH" n.tmp; mv n.tmp "$REPORT_PATH"; finalize 1 "max iterations" verify'
+  assert_eq 2 "$R2_RC" "finalize: stop-record write failure -> exit 2"
+  assert_eq "SDD-LOOP-EXIT: r1 2" "$R2_OUT" "finalize: stop-record write failure -> EXIT 2"
+}
+
+test_e2e_pass_first_iteration
+test_e2e_revise_then_pass
+test_e2e_max_iterations
+test_e2e_repetition
+test_e2e_no_confirmed_defects
+test_e2e_no_progress
+test_e2e_tests_fail_after_revise
+test_e2e_final_gate_fail
+test_e2e_tests_modify_repo
+test_e2e_verify_errors
+test_e2e_timeouts
+test_e2e_feature_commands
+test_e2e_preflight_failure_no_run_line
+test_finalize_stop_record_failure
+
 test_summary

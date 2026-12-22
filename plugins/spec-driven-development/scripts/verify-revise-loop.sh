@@ -538,8 +538,9 @@ finalize() {
   if declare -F finalize_issue_log >/dev/null 2>&1; then
     finalize_issue_log "$code" "$reason" "$phase" || true
   fi
+  # A failed stop-record write makes the run an error (spec: exit 2).
   if declare -F record_stop >/dev/null 2>&1; then
-    record_stop "$code" "$reason" "$phase" "$child_rc" "$stderr_file" || true
+    record_stop "$code" "$reason" "$phase" "$child_rc" "$stderr_file" || code=2
   fi
   cleanup_resources
   printf 'SDD-LOOP-EXIT: %s %s\n' "${RUN_ID:-unknown}" "$code"
@@ -1169,7 +1170,7 @@ _vrl_blank() {
 _vrl_key_ok() {
   local LC_ALL=C rest
   [ -n "$1" ] || return 1
-  rest=$(printf '%s' "$1" | sed -e 's/%[0-9A-Fa-f][0-9A-Fa-f]//g')
+  rest=$(printf '%s' "$1" | LC_ALL=C sed -e 's/%[0-9A-Fa-f][0-9A-Fa-f]//g')
   case "$rest" in
     *[!A-Za-z0-9._/-]*) return 1 ;;
   esac
@@ -1292,7 +1293,7 @@ validate_verify_response() {
 # (<issues_file>.blocking: the PLAN/DOD/P0/P1/P2 lines). A PASS with blocking
 # issues, or a REVISE with no issue lines at all, returns 2.
 decide_blocking() {
-  local f="$1" n type rest total=0 blocking=0
+  local f="$1" line n type rest total=0 blocking=0
   BLOCKING_FILE="$f.blocking"
   : > "$BLOCKING_FILE" || { _vrl_err "cannot write $BLOCKING_FILE"; return 2; }
   while IFS= read -r line || [ -n "$line" ]; do
@@ -1448,15 +1449,286 @@ EOF2
   return 0
 }
 
+# ---- Iteration engine -----------------------------------------------------------
+
+# _vrl_reason_from <errfile> <fallback>: copies <errfile> to stderr and prints its
+# first line without the "error: " prefix, or <fallback> if it is empty.
+_vrl_reason_from() {
+  local r=""
+  if [ -s "${1:-}" ]; then
+    cat "$1" >&2
+    r=$(head -n 1 "$1")
+    r=${r#error: }
+  fi
+  printf '%s' "${r:-$2}"
+}
+
+# _vrl_split_issues <issues> <blocking-out> <p3-out>: "n TYPE KEY title" lines to
+# the report's "TYPE<TAB>KEY<TAB>title" lists.
+_vrl_split_issues() {
+  local n t k title
+  : > "$2" && : > "$3" || return 2
+  while read -r n t k title; do
+    [ -n "$n" ] || continue
+    case "$t" in
+      P3) printf '%s\t%s\t%s\n' "$t" "$k" "$title" >> "$3" ;;
+      *) printf '%s\t%s\t%s\n' "$t" "$k" "$title" >> "$2" ;;
+    esac
+  done < "$1"
+}
+
+# _vrl_child_timeout <minutes>: seconds for run_child (minutes x _vrl_time_unit).
+_vrl_child_timeout() {
+  printf '%s' $((10#$1 * $(_vrl_time_unit)))
+}
+
+# _iter_report: writes this iteration's report section once (IT_* globals).
+_iter_report() {
+  [ -z "${IT_REPORTED:-}" ] || return 0
+  IT_REPORTED=1
+  report_iteration "$ITER" "$IT_SESSION" "$IT_RAW" "$IT_DECISION" "$IT_BLK" "$IT_P3" \
+    "$IT_REVISE" "$IT_CHANGED" "$IT_TEST"
+}
+
+# _iter_stop <code> <reason> <phase> [child_rc] [stderr_file]: the iteration
+# section first, then the one stop routine (never returns).
+_iter_stop() {
+  _iter_report
+  [ "${1:-}" = 0 ] || printf 'stop (exit %s): %s\n' "${1:-}" "${2:-}" >&2
+  finalize "$@"
+}
+
+# _iter_postconditions <verify|revise|runner>: on failure stop with exit 2.
+_iter_postconditions() {
+  check_postconditions "$1" || _iter_stop 2 "$POST_REASON" "$POST_PHASE"
+}
+
+# _iter_tests <label>: runs the plan's tests (runner through run_child under
+# --test-timeout), then the runner postconditions. ERROR, inconsistent output or a
+# timeout stop with exit 2; otherwise T_VERDICT is PASS or FAIL and IT_TEST is set.
+_iter_tests() {
+  SDD_LOOP_PHASE=tests
+  run_tests_gate "$1"
+  _iter_postconditions runner
+  IT_TEST="$(grep '^VERDICT:' "$T_OUT_FILE" 2>/dev/null | head -n 1) (run dir: ${T_RUNDIR:-unknown})"
+  if [ "$T_TIMED_OUT" = 1 ]; then
+    _iter_stop 2 "tests timed out" tests "$CHILD_RC" "$T_ERR_FILE"
+  fi
+  case "$T_VERDICT" in
+    PASS|FAIL) ;;
+    *) _iter_stop 2 "tests reported ERROR or inconsistent runner output" tests "$CHILD_RC" "$T_ERR_FILE" ;;
+  esac
+}
+
+# _iter_final_gate: spec step 8 (no blocking issues).
+_iter_final_gate() {
+  local pre="$TMP_DIR/gate.$ITER.pre" post="$TMP_DIR/gate.$ITER.post"
+  SDD_LOOP_PHASE=fingerprint
+  write_manifest "$pre" || _iter_stop 2 "cannot fingerprint the repository before the final test gate" fingerprint
+  _iter_tests "gate-$ITER"
+  if [ "$T_VERDICT" = FAIL ]; then
+    _iter_stop 1 "verify found no blocking issues but tests fail" tests
+  fi
+  SDD_LOOP_PHASE=fingerprint
+  write_manifest "$post" || _iter_stop 2 "cannot fingerprint the repository after the final test gate" fingerprint
+  if ! cmp -s "$pre" "$post"; then
+    _iter_stop 2 "tests modified the repository" tests
+  fi
+  MANUAL_CHECKS_FILE="$TMP_DIR/manual-checks"
+  extract_manual_checks "$PLAN_ABS" > "$MANUAL_CHECKS_FILE" 2>/dev/null || : > "$MANUAL_CHECKS_FILE"
+  _iter_stop 0 "no blocking issues and the tests pass" tests
+}
+
+# _iter_dismissed <issues> <dispositions> <out>: one line per NOT_REAL issue,
+# "TYPE KEY title: reason".
+_iter_dismissed() {
+  local n kind reason it t k title
+  : > "$3" || return 2
+  while read -r n kind reason; do
+    [ "$kind" = NOT_REAL ] || continue
+    it=$(awk -v n="$n" '$1 == n' "$1" | head -n 1)
+    read -r _ t k title <<EOF_D
+$it
+EOF_D
+    printf '%s %s %s: %s\n' "$t" "$k" "$title" "$reason" >> "$3"
+  done < "$2"
+}
+
+# iteration <k>: spec "One iteration k", steps 1-8. Returns 0 to go on with
+# iteration k+1; every stop goes through finalize and does not return.
+iteration() {
+  local k="$1" d="$TMP_DIR" uuid vout verr issues errf j pre post prehead rout rerr
+  IT_REPORTED=""
+  IT_SESSION=""; IT_RAW="n/a"; IT_DECISION="n/a"
+  IT_BLK="$d/iter.$k.blocking.tsv"; IT_P3="$d/iter.$k.p3.tsv"
+  IT_REVISE="n/a"; IT_CHANGED="$d/iter.$k.changed"; IT_TEST="n/a"
+  : > "$IT_BLK"; : > "$IT_P3"; : > "$IT_CHANGED"
+  errf="$d/iter.$k.validate.err"
+  # 1. Verify.
+  SDD_LOOP_PHASE=verify
+  uuid=$(gen_uuid 2>"$errf") || _iter_stop 2 "$(_vrl_reason_from "$errf" "cannot generate a session id")" verify
+  IT_SESSION=$uuid
+  PRE_CHILD_MANIFEST="$d/verify.$k.pre"
+  SDD_LOOP_PHASE=fingerprint
+  write_manifest "$PRE_CHILD_MANIFEST" || _iter_stop 2 "cannot fingerprint the repository before verify" fingerprint
+  SDD_LOOP_PHASE=verify
+  vout="$d/verify.$k.out"; verr="$d/verify.$k.err"
+  run_child "$(_vrl_child_timeout "$TIMEOUT_MIN")" "$vout" "$verr" \
+    claude -p --session-id "$uuid" --plugin-dir "$PLUGIN_DIR" \
+    --permission-mode bypassPermissions --output-format text "/sdd:verify $PLAN_REL --loop" \
+    || _iter_stop 2 "cannot start the verify call" verify
+  _iter_postconditions verify
+  if [ "$CHILD_TIMED_OUT" = 1 ]; then
+    _iter_stop 2 "verify timed out" verify "$CHILD_RC" "$verr"
+  fi
+  if [ "$CHILD_RC" != 0 ]; then
+    _iter_stop 2 "verify exited with status $CHILD_RC" verify "$CHILD_RC" "$verr"
+  fi
+  # 2. Validate the response.
+  issues="$d/verify.$k.issues"
+  if ! validate_verify_response "$vout" "$issues" 2>"$errf"; then
+    _iter_stop 2 "$(_vrl_reason_from "$errf" "protocol error in the verify response")" verify
+  fi
+  IT_RAW="$V_VERDICT${V_REASON:+ $V_REASON}"
+  if [ "$V_VERDICT" = ERROR ]; then
+    _iter_stop 2 "verify reported an error: ${V_REASON:-no reason given}" verify
+  fi
+  # The tree has now been judged by a verify: no unverified revise is pending.
+  UNVERIFIED_REVISE_K=""
+  UNVERIFIED_CHANGED_FILE=""
+  # 3. Decide.
+  if ! decide_blocking "$issues" 2>"$errf"; then
+    _iter_stop 2 "$(_vrl_reason_from "$errf" "protocol error in the verify response")" verify
+  fi
+  _vrl_split_issues "$issues" "$IT_BLK" "$IT_P3" || _iter_stop 2 "cannot write the issue lists" verify
+  if [ ! -s "$BLOCKING_FILE" ]; then
+    IT_DECISION="no blocking issues: final test gate"
+    _iter_final_gate
+  fi
+  # 4. Repetition.
+  blocking_key_set "$issues" > "$KEYSETS_DIR/keyset.$k" || _iter_stop 2 "cannot record the blocking key set" verify
+  j=$(repeat_of "$KEYSETS_DIR/keyset.$k" "$k")
+  if [ "$j" != none ]; then
+    IT_DECISION="blocking issues: stop (repetition)"
+    _iter_stop 1 "suspected repetition (same blocking keys as iteration $j)" verify
+  fi
+  # 5. Max.
+  if [ "$k" -ge "$MAX_ITER" ]; then
+    IT_DECISION="blocking issues: stop (max iterations)"
+    _iter_stop 1 "max iterations" verify
+  fi
+  # 6. Revise.
+  IT_DECISION="blocking issues: revise"
+  pre="$d/revise.$k.pre"; post="$d/revise.$k.post"
+  SDD_LOOP_PHASE=fingerprint
+  write_manifest "$pre" || _iter_stop 2 "cannot fingerprint the repository before revise" fingerprint
+  prehead=$(git rev-parse --verify -q HEAD 2>/dev/null)
+  SDD_LOOP_PHASE=revise
+  UNVERIFIED_REVISE_K=$k
+  UNVERIFIED_CHANGED_FILE=""
+  rout="$d/revise.$k.out"; rerr="$d/revise.$k.err"
+  run_child "$(_vrl_child_timeout "$TIMEOUT_MIN")" "$rout" "$rerr" \
+    claude -p --resume "$uuid" --plugin-dir "$PLUGIN_DIR" \
+    --permission-mode bypassPermissions --output-format text "/sdd:revise --loop" \
+    || _iter_stop 2 "cannot start the revise call" revise
+  # Changed paths, while they can still be computed (also for the stop record).
+  if write_manifest "$post" 2>/dev/null; then
+    manifest_changed_paths "$pre" "$post" "$prehead" | tr '\0' '\n' > "$IT_CHANGED"
+    UNVERIFIED_CHANGED_FILE=$IT_CHANGED
+  else
+    rm -f "$post"
+  fi
+  _iter_postconditions revise
+  if [ "$CHILD_TIMED_OUT" = 1 ]; then
+    _iter_stop 2 "revise timed out" revise "$CHILD_RC" "$rerr"
+  fi
+  if [ "$CHILD_RC" != 0 ]; then
+    _iter_stop 2 "revise exited with status $CHILD_RC" revise "$CHILD_RC" "$rerr"
+  fi
+  if ! validate_revise_response "$rout" "$BLOCKING_FILE" 2>"$errf"; then
+    if [ -n "${R_REASON:-}" ]; then
+      _vrl_reason_from "$errf" "" >/dev/null
+      _iter_stop 2 "revise reported an error: $R_REASON" revise
+    fi
+    _iter_stop 2 "$(_vrl_reason_from "$errf" "protocol error in the revise response")" revise
+  fi
+  IT_REVISE="fixed $R_FIXED / not real $R_NOT_REAL / total $R_TOTAL"
+  [ -f "$post" ] || _iter_stop 2 "cannot fingerprint the repository after revise" fingerprint
+  # 7. Outcomes.
+  if [ "$R_FIXED" = 0 ]; then
+    # Without changes there is nothing unverified to point at.
+    [ -s "$IT_CHANGED" ] || UNVERIFIED_REVISE_K=""
+    _iter_report
+    _iter_dismissed "$issues" "$R_DISP_FILE" "$d/iter.$k.dismissed" \
+      || _iter_stop 2 "cannot list the dismissed issues" revise
+    report_write "- Issues dismissed by investigation, pending developer decision:
+$(_report_list "$d/iter.$k.dismissed")"
+    _iter_stop 1 "no confirmed defects" revise
+  fi
+  if cmp -s "$pre" "$post"; then
+    UNVERIFIED_REVISE_K=""
+    _iter_stop 1 "no progress" revise
+  fi
+  _iter_tests "revise-$k"
+  if [ "$T_VERDICT" = FAIL ]; then
+    _iter_stop 1 "tests failing after revise" tests
+  fi
+  _iter_report
+  return 0
+}
+
 main() {
+  local rc
   case "${1:-}" in
     --help)
       usage
       return 0
       ;;
   esac
-  parse_args "$@" || return $?
-  return 0
+  SDD_LOOP_PHASE=preflight
+  parse_args "$@" || return 2
+  validate_plan_path "$PLAN_ARG" || return 2
+  check_repo_state || return 2
+  check_tools || { rm -f "$DIRTY_FILE"; return 2; }
+  check_submodules_clean || { rm -f "$DIRTY_FILE"; return 2; }
+  extract_test_commands "$PLAN_ABS" || { rm -f "$DIRTY_FILE"; return 2; }
+  SDD_LOOP_PHASE=lock
+  acquire_lock "$PLAN_ABS" || { rm -f "$DIRTY_FILE" "$FEATURE_CMDS_FILE"; return 2; }
+  install_traps
+  init_run_id
+  SDD_LOOP_PHASE=preflight
+  # Until SDD-LOOP-RUN is printed, a failure leaves stdout empty: no EXIT line.
+  rc=0
+  setup_tmp || rc=2
+  if [ "$rc" = 0 ]; then
+    { mv "$DIRTY_FILE" "$TMP_DIR/dirty" && DIRTY_FILE="$TMP_DIR/dirty" \
+      && mv "$FEATURE_CMDS_FILE" "$TMP_DIR/feature-initial" && FEATURE_CMDS_FILE="$TMP_DIR/feature-initial" \
+      && ACCEPTED_FEATURE_FILE="$TMP_DIR/accepted" && cp "$FEATURE_CMDS_FILE" "$ACCEPTED_FEATURE_FILE"; } \
+      || { _vrl_err "cannot set up the private temp dir"; rc=2; }
+  fi
+  if [ "$rc" = 0 ]; then
+    set_report_path "$PLAN_ABS"
+    ensure_report_ignored && report_path_check || rc=2
+  fi
+  if [ "$rc" = 0 ]; then
+    PLUGIN_DIR=$(cd "$SDD_LOOP_SCRIPT_DIR/.." && pwd -P) \
+      || { _vrl_err "cannot resolve the plugin dir"; rc=2; }
+  fi
+  if [ "$rc" != 0 ]; then
+    trap - EXIT TERM INT
+    rm -f "$DIRTY_FILE" "$FEATURE_CMDS_FILE"
+    cleanup_resources
+    return 2
+  fi
+  KEYSETS_DIR=$TMP_DIR
+  emit_run
+  report_run_header
+  unset CLAUDECODE
+  ITER=0
+  while :; do
+    ITER=$((ITER + 1))
+    iteration "$ITER"
+  done
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
