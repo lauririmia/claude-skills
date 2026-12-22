@@ -698,6 +698,17 @@ write_commands_file() {
   return 0
 }
 
+# _vrl_time_unit: seconds per minute — SDD_LOOP_TIME_UNIT (test-only override) if it
+# is 1-4 decimal digits and non-zero, else 60. Checked as a string, never evaluated.
+_vrl_time_unit() {
+  local u="${SDD_LOOP_TIME_UNIT:-}"
+  case "$u" in
+    [0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9])
+      [ $((10#$u)) -gt 0 ] && { printf '%s' $((10#$u)); return 0; } ;;
+  esac
+  printf '60'
+}
+
 # run_tests_gate <label>: runs the plan's tests through run-tests.sh. Sets
 # T_VERDICT (PASS|FAIL|ERROR), T_RUNDIR (the runner's run dir, may be empty),
 # T_OUT_FILE, T_ERR_FILE and T_TIMED_OUT (0|1). The runner goes through run_child
@@ -716,7 +727,9 @@ run_tests_gate() {
   T_ERR_FILE="$dir/tests-$label.err"
   T_TIMED_OUT=0
   write_commands_file "$cmds" || return 0
-  tmo=$((10#${TEST_TIMEOUT_MIN:-$SDD_LOOP_DEFAULT_TEST_TIMEOUT} * ${SDD_LOOP_TIME_UNIT:-60}))
+  tmo="${TEST_TIMEOUT_MIN:-$SDD_LOOP_DEFAULT_TEST_TIMEOUT}"
+  case "$tmo" in ''|*[!0-9]*) tmo=$SDD_LOOP_DEFAULT_TEST_TIMEOUT ;; esac
+  tmo=$((10#$tmo * $(_vrl_time_unit)))
   run_child "$tmo" "$T_OUT_FILE" "$T_ERR_FILE" bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds"
   rc=$CHILD_RC
   T_TIMED_OUT=$CHILD_TIMED_OUT
@@ -1003,7 +1016,7 @@ _vrl_pc_fail() {
 # 2 with POST_PHASE (verify|revise|tests|commands|fingerprint|report) and
 # POST_REASON set and the reason on stderr. Run it from the repo root.
 check_postconditions() {
-  local kind="${1:-}" phase cur base msg save_f save_full nf nfull post missing
+  local kind="${1:-}" phase cur base msg save_f save_full nf nfull post missing rc
   POST_PHASE=""
   POST_REASON=""
   case "$kind" in
@@ -1047,8 +1060,19 @@ check_postconditions() {
     rm -f "$nf"
     _vrl_pc_fail commands "the Full suite command changed"; return 2
   fi
+  # Fail closed: without a readable accepted set there is nothing to compare to.
+  if [ -z "${ACCEPTED_FEATURE_FILE:-}" ] || [ ! -f "$ACCEPTED_FEATURE_FILE" ] \
+    || [ ! -r "$ACCEPTED_FEATURE_FILE" ]; then
+    rm -f "$nf"
+    _vrl_pc_fail commands "the accepted Feature command set is missing or unreadable"; return 2
+  fi
   if [ "$kind" = revise ]; then
     missing=$(grep -vxF -f "$nf" "$ACCEPTED_FEATURE_FILE" 2>/dev/null)
+    rc=$?
+    if [ "$rc" -ge 2 ]; then
+      rm -f "$nf"
+      _vrl_pc_fail commands "cannot compare the Feature commands with the accepted set"; return 2
+    fi
     if [ -n "$missing" ]; then
       rm -f "$nf"
       _vrl_pc_fail commands "revise removed or replaced an accepted Feature command"; return 2

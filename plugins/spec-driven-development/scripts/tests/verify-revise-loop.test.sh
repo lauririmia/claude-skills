@@ -1252,7 +1252,7 @@ test_run_child_runner_limitation() {
   p=$(cat "$pidf" 2>/dev/null)
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
     assert_eq 0 0 "limitation: orphaned test command survives (documented)"
-    kill -KILL "$p" 2>/dev/null
+    kill -KILL -- "-$p" 2>/dev/null; pkill -KILL -P "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null
   else
     assert_eq alive gone "limitation: orphaned test command survives (documented)"
   fi
@@ -1290,6 +1290,7 @@ pc_env() {
 # pc_case <kind> <setup> <change>: sets PC_RC, PC_PHASE and PC_ACCEPTED.
 pc_case() {
   local d
+  rm -f "$TEST_ROOT/pcres" "$TEST_ROOT/pcacc"
   d=$(mk_loop_repo)
   ( cd "$d" && eval "$2" ) >/dev/null 2>&1
   (
@@ -1312,15 +1313,15 @@ test_postconditions() {
     assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition $k: unchanged repo passes"
   done
   pc_case revise "" "git checkout -q -b other"
-  assert_eq 2 "$PC_RC" "postcondition: branch switched -> 2"
+  assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: branch switched -> 2 revise"
   pc_case runner "" "git checkout -q --detach"
-  assert_eq 2 "$PC_RC" "postcondition: detached HEAD -> 2"
+  assert_eq "2 tests" "$PC_RC $PC_PHASE" "postcondition: detached HEAD -> 2 tests"
   pc_case revise "" "echo x >> docs/plan.md; git commit -q -am more"
   assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: new commit on the branch allowed"
   pc_case revise "" 'git update-ref refs/heads/main "$(git commit-tree -p main -m moved "main^{tree}")"'
-  assert_eq 2 "$PC_RC" "postcondition: base branch moved -> 2"
+  assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: base branch moved -> 2 revise"
   pc_case revise "" 'git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/feature/x'
-  assert_eq 2 "$PC_RC" "postcondition: origin/HEAD now names another base -> 2"
+  assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: origin/HEAD now names another base -> 2 revise"
   pc_case revise "" "sed 's/^- \*\*Full suite:\*\* .*/- **Full suite:** \`true 2\`/' docs/plan.md > p && mv p docs/plan.md"
   assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Full suite changed -> 2 commands"
   pc_case revise "" "sed 's/^- \*\*Full suite:\*\* .*/- **Full suite:**/' docs/plan.md > p && mv p docs/plan.md"
@@ -1348,9 +1349,29 @@ echo new" "$PC_ACCEPTED" "postcondition: added Feature command becomes the accep
   pc_case runner "" ': > .git/info/exclude'
   assert_eq "2 report" "$PC_RC $PC_PHASE" "postcondition: report no longer ignored -> 2"
   pc_case revise "" "rm docs/plan.md"
-  assert_eq 2 "$PC_RC" "postcondition: plan deleted -> 2"
+  assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: plan deleted -> 2 revise"
   pc_case bogus "" ":"
   assert_eq 2 "$PC_RC" "postcondition: unknown kind -> 2"
+  # The accepted Feature set must exist: a missing one fails closed.
+  pc_case revise "" 'rm -f "$ACCEPTED_FEATURE_FILE"'
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: missing accepted Feature file after revise -> 2 commands"
+  pc_case revise "" 'ACCEPTED_FEATURE_FILE='
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: unset accepted Feature file after revise -> 2 commands"
+  pc_case verify "" 'rm -f "$ACCEPTED_FEATURE_FILE"'
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: missing accepted Feature file after verify -> 2 commands"
+}
+# SDD_LOOP_TIME_UNIT is validated before arithmetic (invalid -> default 60 s).
+test_run_tests_gate_time_unit() {
+  local saved="$SDD_LOOP_SCRIPT_DIR"
+  rm -f "$TEST_ROOT/pwn"
+  gate 0 'VERDICT: PASS
+' tu1 >/dev/null 2>&1
+  TEST_TIMEOUT_MIN=1 SDD_LOOP_TIME_UNIT=x run_tests_gate tu2
+  assert_eq "PASS 0" "$T_VERDICT $T_TIMED_OUT" "time unit: non-numeric falls back to 60 s"
+  TEST_TIMEOUT_MIN=1 SDD_LOOP_TIME_UNIT='a[$(touch "$TEST_ROOT/pwn")]' run_tests_gate tu3
+  assert_eq "PASS 0" "$T_VERDICT $T_TIMED_OUT" "time unit: expression falls back to 60 s"
+  assert_false "time unit: never evaluated" "$([ -e "$TEST_ROOT/pwn" ]; echo $?)"
+  SDD_LOOP_SCRIPT_DIR="$saved"
 }
 
 test_run_child_exit_codes
@@ -1359,6 +1380,7 @@ test_run_child_sweep
 test_run_child_runner_limitation
 test_run_tests_gate_timeout
 test_postconditions
+test_run_tests_gate_time_unit
 
 test_manifest_basic
 test_manifest_filenames
