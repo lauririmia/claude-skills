@@ -25,7 +25,7 @@
 - Run dir: `mktemp -d "<abs TMPDIR>/sdd-tests.XXXXXX"`, mode 700, contains `commands`, `<id>.out`, `results` (`<id> <exit> <cmd>` per finished command), `runner.err`, `pid`.
 - Stdout limits: ≤ 25 lines and ≤ 3,072 bytes. Excerpt: last 15 lines of the first failing command, prefix `| `, each ≤ 160 bytes, nonprinting control chars stripped, terminator `--- end excerpt ---` always printed.
 - Exit codes: 0 = PASS, 1 = FAIL, 3 = ERROR. Child 126/127 → ERROR (run stops); any other non-zero child exit (including 2) → FAIL.
-- Every `ERROR:` reason is single-line, ≤ 200 bytes. `TMPDIR` (resolved, absolute) must not contain a newline and must be ≤ 512 bytes.
+- Every `ERROR:` reason is single-line, ≤ 200 bytes. `TMPDIR` (resolved, absolute) must not contain a newline and must be ≤ 512 bytes. The resolved absolute value is exported as `TMPDIR` before the `cd` to the repo root, so child commands see the same directory even when the caller passed a relative `TMPDIR`.
 - Cancellation: `TERM`/`INT` → `TERM` to the command's process group, up to 5 s grace, then `KILL`; exit 3. Traps disabled before the verdict is printed; exactly one unprefixed `VERDICT:` line ever.
 - Skill acceptance rule: accept only `0/PASS`, `1/FAIL`, `3/ERROR` with exactly one unprefixed `VERDICT:` from a completed task; anything else is ERROR and dispatches no fix.
 - Loop limit: at most 3 consecutive FAIL rounds per skill invocation, then ask the user.
@@ -60,6 +60,7 @@
   - `relative commands-file path from a nested dir` (`mkdir -p sub/dir`, file `sub/dir/cmds`, run from `sub/dir` with `cmds`) → not `R_RC=3` (Task 2 makes it PASS; here assert `R_RC != 3`).
   - `TMPDIR with a newline` and `TMPDIR longer than 512 bytes` → `R_RC=3`.
   - `unwritable TMPDIR` (`chmod 500`) → `R_RC=3`.
+  - `relative TMPDIR from a nested dir` (run from `sub` with `TMPDIR=tmp`, `sub/tmp` exists, `full: mktemp`) → `R_RC=0` (child commands get the exported absolute `TMPDIR`).
   - `final full: line without trailing newline`, `CRLF line endings`, `extra spaces after prefix`, `# comment and blank lines` → not `R_RC=3`.
   - every `ERROR:` line ≤ 200 bytes.
 - [ ] **Step 2: Run** `bash plugins/spec-driven-development/scripts/tests/run-tests.test.sh` — Expected: FAIL (runner missing).

@@ -112,6 +112,8 @@ case "$ABS_TMPDIR" in
 esac
 [ "$(byte_len "$ABS_TMPDIR")" -le "$MAX_TMPDIR_BYTES" ] \
   || fail_pre "TMPDIR is longer than $MAX_TMPDIR_BYTES bytes"
+# Child commands run from the repo root, so a relative TMPDIR must not leak.
+export TMPDIR="$ABS_TMPDIR"
 
 # --- Repository root ---------------------------------------------------------
 

@@ -222,6 +222,20 @@ test_relative_path_from_nested_dir() {
   assert_eq 0 "$R_RC" "relative commands-file path from a nested dir: exit code"
 }
 
+# A relative TMPDIR is resolved from the caller's dir; child commands run from
+# the repo root must still see the same (absolute) TMPDIR.
+test_relative_tmpdir_from_nested_dir() {
+  local repo
+  repo=$(mk_repo)
+  mkdir -p "$repo/sub/tmp"
+  printf 'full: mktemp\n' > "$repo/sub/cmds"
+  RUN_TMPDIR=tmp
+  run_runner "$repo/sub" cmds
+  unset RUN_TMPDIR
+  check_run_output "relative TMPDIR from a nested dir"
+  assert_eq 0 "$R_RC" "relative TMPDIR from a nested dir: exit code"
+}
+
 # --- Execution ---------------------------------------------------------------
 
 # Writes $1 (exact content) as the commands file of a fresh repo and runs the
@@ -772,6 +786,7 @@ test_unwritable_tmpdir
 test_long_path_error_is_bounded
 test_valid_files
 test_relative_path_from_nested_dir
+test_relative_tmpdir_from_nested_dir
 test_repo_path_with_spaces
 test_a_and_b_pass
 test_one_a_fails
