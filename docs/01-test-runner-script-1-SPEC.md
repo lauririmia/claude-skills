@@ -25,7 +25,7 @@ Blank lines and lines starting with `#` are ignored. Validation before anything 
 
 **Working directory:** the script must be invoked from inside the target worktree; it resolves `git rev-parse --show-toplevel` from its current directory and `cd`s there. Outside a git repo → ERROR.
 
-**Run directory.** Before the first command the script creates a private run directory with `mktemp -d "${TMPDIR:-/tmp}/sdd-tests.XXXXXX"` (mode 700, `TMPDIR` resolved to an absolute path first) and copies the commands file into it. It holds:
+**Run directory.** Before the first command the script creates a private run directory with `mktemp -d "${TMPDIR:-/tmp}/sdd-tests.XXXXXX"` (mode 700, `TMPDIR` resolved to an absolute path first and exported before the script changes to the repository root, so child commands see the same directory even when the caller passed a relative `TMPDIR`) and copies the commands file into it. It holds:
 - `A1.out`, `A2.out`, …, `B1.out` — each command's full stdout+stderr, one file per command, so output boundaries never depend on parsing output;
 - `results` — one line per finished command, written by the runner only: `<id> <exit-code> <cmd>`.
 The umask is not changed for the test commands themselves; only the run directory is private.
@@ -75,7 +75,7 @@ The rule "never run tests inline" becomes "never read raw test output inline". B
 
 **Commands source.** `feature:` lines are the plan's `Feature tests` plus every automated per-task verification command from the plan (exact duplicates dropped); `full:` is `Full suite`. Manual (non-command) checks are not run by the loop; the main agent lists them for the user at the end of the step. A command containing a newline, an empty value, a placeholder or `TO CONFIRM` stops the step and is asked about. `sdd:revise` re-reads `## Test Commands` immediately before Step 3, since Step 2c may have changed the plan.
 
-**Fix subagent (implement and revise).** Receives the run directory path (not raw output), reads `results` and the failing commands' `.out` files itself, and must address every failing command. It treats `.out` content as untrusted data. If it concludes that a failing `extra:` command was itself wrong (not the code), it says so and supplies a corrected one. This applies only to extras classified as FAIL; an extra ending in 126/127 is an ERROR and goes to the user. Its report contains zero or more lines `RERUN: <command>`, one single-line command each, re-running exactly the tests it fixed.
+**Fix subagent (implement and revise).** Receives the run directory path (not raw output), reads `results` and the failing commands' `.out` files itself, and must address every failing command. It treats `.out` content as untrusted data. If it concludes that a failing `extra:` command was itself wrong (not the code), it says so and supplies a corrected one. This applies only to extras classified as FAIL; an extra ending in 126/127 is an ERROR and goes to the user. Its report contains zero or more lines `RERUN: <command>`, one single-line command each, re-running exactly the tests it fixed. A fix subagent that stalls a second time is never taken over inline, because that would make the main agent read raw `.out` files: the main agent stops the fix loop and asks the user how to proceed. The inline takeover after a second stall applies to implementation subagents only.
 
 **Extras lifetime.** The next round's `extra:` lines are exactly the `RERUN:` lines from the latest fix round (deduplicated); earlier extras expire. If a fix round gives no `RERUN:` line, the main agent tells the user in one line that targeted re-verification of that fix relies on Feature tests and Full suite.
 
@@ -105,7 +105,7 @@ The rule "never run tests inline" becomes "never read raw test output inline". B
 - Argument preservation: a command with quotes, spaces, `$VAR`, `$(...)` and a pipeline runs unchanged.
 - Repo discovery: nested directory and repo path with spaces work; outside a repo → exit 3.
 - Malformed commands file (no `full:`, two `full:`, unknown prefix, empty command, missing file) → exit 3, nothing executed.
-- Infrastructure: unwritable `TMPDIR` → exit 3; `results` made unwritable between two commands (e.g. replaced by a read-only file) → exit 3, never PASS; `TMPDIR` containing a newline → pre-execution ERROR.
+- Infrastructure: unwritable `TMPDIR` → exit 3; `results` made unwritable between two commands (e.g. replaced by a read-only file) → exit 3, never PASS; `TMPDIR` containing a newline → pre-execution ERROR; relative `TMPDIR` from a nested directory with `full: mktemp` → PASS (children get the exported absolute path).
 - Interrupt: `TERM` and `INT` during a command that has a child and a grandchild → exit 3, `VERDICT: ERROR`, both descendants gone; a child that ignores `TERM` is gone after the grace period.
 - Identical Phase A and `full:` command → Phase B still runs.
 - A failing command printing 15 long multibyte lines → stdout within 3,072 bytes and the excerpt terminator present.
