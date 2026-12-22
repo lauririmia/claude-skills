@@ -86,7 +86,7 @@ If the section is missing (a plan written before it existed) or `<FULL_SUITE>` r
 
 Also collect every automated per-task verification command from the plan (they join `<FEATURE_TESTS>` in Step 4) and, separately, any manual (non-command) checks the plan lists — those are never run by Step 4's loop; they are listed for the user at the end of Step 4.
 
-Every command must be one executable shell line. If any resolved command contains a newline, is empty, is still a placeholder (e.g. `<command>`), or reads `TO CONFIRM`, stop this step and ask the user about it — never run or repair it on a guess.
+Every command must be one executable shell line. If any resolved command contains a newline, is empty, is still a placeholder (e.g. `<command>`), or reads `TO CONFIRM`, stop this step and ask the user about it — never run or repair it on a guess. A per-task verification command whose success is a non-zero exit (e.g. a bare `grep` expected to find nothing) is not copied as-is: use its negated form (`! grep ...`) only if the plan states the expected result unambiguously, otherwise stop and ask the user.
 
 ### Step 2 — Dispatch implementation subagent
 

@@ -144,7 +144,7 @@
   - `revise/SKILL.md` contains `re-read` near `## Test Commands` (`grep -n "re-read.*Test Commands"`).
   - `revise/SKILL.md` Step 2c creates a missing `## Test Commands` section (`grep -n "create the .## Test Commands. section"`, case-insensitive) and asks the fix subagent to report its regression command (`grep -n "regression command"`). It also writes a resolved `TO CONFIRM` entry back to the plan (`grep -n "TO CONFIRM.*resolved in Step 1"`).
   - `implement/SKILL.md`: the second-stall rule says a fix subagent is never taken over inline and the user is asked instead (`grep -n "fix subagent.*never taken over inline"`).
-  - `plan/SKILL.md` OVERRIDE 9 contains `single-line`, `non-interactive`, `manual checks`.
+  - `plan/SKILL.md` OVERRIDE 9 contains `single-line`, `non-interactive`, `manual checks`, and `exit 0` with a negated-check example (`! grep`).
 - [ ] **Step 2: Run** `bash plugins/spec-driven-development/scripts/tests/skill-text.test.sh` — Expected: FAIL.
 - [ ] **Step 3: Rewrite the skills** (English, keep each file's existing style):
   - **implement Step 4 → "Run the test script"** and **revise Step 3 → same procedure** (written out in both, self-contained):
@@ -157,9 +157,9 @@
   - **Step 1 of both skills (test commands):** a command with a newline, empty, a placeholder or `TO CONFIRM` stops the step and is asked about; revise re-reads `## Test Commands` immediately before Step 3. For a legacy plan without `## Test Commands`, revise Step 2c creates the section (resolved Feature tests + Full suite) before adding the new regression command, and the fix subagent reports the exact regression command it added, so the regression test always reaches the `feature:` lines. When the section exists but an entry reads `TO CONFIRM` or a placeholder, revise Step 2c writes the value resolved in Step 1 back into that entry, so Step 3's re-read never brings the placeholder back.
   - **implement Subagent Timeout & Escalation:** drop every testing-subagent mention (the paragraph at 64 and the example at 66); it covers implementation and fix subagents only, and points to Step 4's watcher for the test run. A fix subagent that stalls a second time is never taken over inline (that would make the main agent read raw `.out` files): the main agent stops the fix loop and asks the user how to proceed; the inline takeover applies to implementation subagents only.
   - **Output rules, Step 3 transition, Step 5, Hard Rules (both skills):** "tests passed" → "commands passed"; "never run tests inline" → "never read raw test output inline"; Phase B is run by the script, never by implementation/fix subagents; Step 5 confirms on a runner PASS.
-  - **plan OVERRIDE 9:** `Feature tests` and `Full suite` hold only executable, non-interactive, terminating, single-line shell commands, each runnable alone from the repo root; `Feature tests` includes automated verification commands; manual checks go in a separate list outside `## Test Commands`.
+  - **plan OVERRIDE 9:** `Feature tests` and `Full suite` hold only executable, non-interactive, terminating, single-line shell commands, each runnable alone from the repo root; `Feature tests` includes automated verification commands; every command must exit 0 exactly when its check succeeds (a "must find nothing" check is written negated, e.g. `! grep -rn ...`); manual checks go in a separate list outside `## Test Commands`.
   - **plugin.json:** bump the patch version.
-- [ ] **Step 4: Run** both feature test files — Expected: PASS. Also `grep -rn "testing subagent" plugins/spec-driven-development/` → no output.
+- [ ] **Step 4: Run** both feature test files — Expected: PASS. Also `! grep -rn "testing subagent" plugins/spec-driven-development/` → exit 0 (no match).
 - [ ] **Step 5: Commit** — `git add -A plugins/spec-driven-development && git commit -m "sdd:implement, sdd:revise: run tests via run-tests.sh instead of a testing subagent; sdd:plan: commands-only Test Commands; bump sdd"`
 
 ---

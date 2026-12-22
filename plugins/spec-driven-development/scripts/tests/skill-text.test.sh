@@ -68,6 +68,13 @@ test_revise_persists_resolved_test_commands() {
   assert_true "revise writes Step 1's resolved value over a TO CONFIRM entry in Step 2c.1" $?
 }
 
+test_verification_nonzero_success_not_copied() {
+  grep -qF "non-zero exit" "$IMPLEMENT"
+  assert_true "implement: a verification command succeeding on non-zero exit is not copied as-is" $?
+  grep -qF "non-zero exit" "$REVISE"
+  assert_true "revise: a verification command succeeding on non-zero exit is not copied as-is" $?
+}
+
 test_implement_fix_stall_asks_user() {
   grep -n "fix subagent.*never taken over inline" "$IMPLEMENT" > /dev/null
   assert_true "implement: second-stalled fix subagent is never taken over inline" $?
@@ -82,7 +89,7 @@ test_plan_override_9() {
   assert_true "plan has an OVERRIDE 9 block" $?
 
   local s
-  for s in "single-line" "non-interactive" "manual checks"; do
+  for s in "single-line" "non-interactive" "manual checks" "exit 0" "! grep"; do
     printf '%s\n' "$block" | grep -qF -- "$s"
     assert_true "plan OVERRIDE 9 contains '$s'" $?
   done
@@ -95,5 +102,6 @@ test_revise_legacy_plan_gets_test_commands
 test_revise_persists_resolved_test_commands
 test_plan_override_9
 test_implement_fix_stall_asks_user
+test_verification_nonzero_success_not_copied
 
 test_summary
