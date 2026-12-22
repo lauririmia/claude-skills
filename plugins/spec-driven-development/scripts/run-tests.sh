@@ -155,13 +155,16 @@ set_error() {
 
 # --- Cancellation ------------------------------------------------------------
 
-# kill_group: TERM to the running command's process group, up to 5 s grace,
-# then KILL to any survivor. The runner reaps the group leader on SIGCHLD, so
-# `kill -0` fails once every member has exited.
+# kill_group: TERM (plus CONT, so stopped members receive it) to the running
+# command's process group, up to 5 s grace, then KILL to any survivor. The
+# runner reaps the group leader on SIGCHLD, so `kill -0` fails once every
+# member has exited.
 kill_group() {
   local pgid="$CUR_PGID" n=0
   [ -n "$pgid" ] || return 0
   kill -TERM -- "-$pgid" 2>/dev/null || return 0
+  # Stopped members only act on TERM once continued.
+  kill -CONT -- "-$pgid" 2>/dev/null
   while kill -0 -- "-$pgid" 2>/dev/null; do
     if [ "$n" -ge "$GRACE_POLLS" ]; then
       kill -KILL -- "-$pgid" 2>/dev/null
@@ -170,6 +173,16 @@ kill_group() {
     sleep 0.1
     n=$((n + 1))
   done
+}
+
+# is_stopped_job <pid>: true if <pid> is a job bash reports as stopped.
+# `jobs -sp` lists the pids of stopped jobs (Bash 3.2-compatible).
+is_stopped_job() {
+  local p
+  for p in $(jobs -sp); do
+    [ "$p" = "$1" ] && return 0
+  done
+  return 1
 }
 
 # on_signal <name>: TERM/INT handler. Stops the running command, records the
@@ -239,6 +252,13 @@ run_cmd() {
   # `wait` returns early when a trapped signal arrives.
   wait "$CUR_PGID"
   rc=$?
+  # A command that stopped itself makes `wait` return (128+signal) while its
+  # group still exists in state T: terminate and reap it before the next
+  # command starts. The recorded exit stays the original `wait` status.
+  if [ -z "$INTERRUPTED" ] && is_stopped_job "$CUR_PGID"; then
+    kill_group
+    wait "$CUR_PGID" 2>/dev/null
+  fi
   CUR_PGID=""
   if [ -z "$INTERRUPTED" ] \
     && ! printf '%s %s %s\n' "$id" "$rc" "$cmd" >> "$RUN_DIR/results"; then

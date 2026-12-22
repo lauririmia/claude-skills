@@ -512,6 +512,30 @@ full: true
   assert_true "background process: runner finished in under 5 s (took ${elapsed}s)" $?
 }
 
+test_command_that_stops_itself() {
+  local repo pidf start elapsed rc1
+  repo=$(mk_repo)
+  pidf="$repo/stopped.pid"
+  printf '%s\n' \
+    "feature: echo \$\$ > '$pidf'; kill -STOP \$\$" \
+    "feature: ! kill -0 \"\$(cat '$pidf')\" 2>/dev/null" \
+    "full: true" > "$repo/cmds"
+  start=$(date +%s)
+  run_runner "$repo" "$repo/cmds"
+  elapsed=$(( $(date +%s) - start ))
+  check_run_output "stopped command"
+  R_DIR=$(printf '%s\n' "$R_OUT" | sed -n '1s/^RUN: //p')
+  assert_eq 1 "$R_RC" "stopped command: exit code"
+  rc1=$(sed -n 's/^A1 \([0-9]*\) .*/\1/p' "$R_DIR/results")
+  [ -n "$rc1" ] && [ "$rc1" -ne 0 ] && [ "$rc1" -ne 126 ] && [ "$rc1" -ne 127 ]
+  assert_true "stopped command: A1 recorded non-zero, not 126/127 (got '$rc1')" $?
+  grep -q '^A2 0 ' "$R_DIR/results"
+  assert_true "stopped command: A2 saw the stopped process gone" $?
+  [ "$elapsed" -lt 10 ]
+  assert_true "stopped command: runner finished in under 10 s (took ${elapsed}s)" $?
+  kill -KILL "$(cat "$pidf")" 2>/dev/null
+}
+
 test_command_reading_stdin() {
   local repo start elapsed
   repo=$(mk_repo)
@@ -817,6 +841,7 @@ test_run_line_before_first_command
 test_concurrent_runs
 test_results_replaced_by_directory
 test_background_process_does_not_block
+test_command_that_stops_itself
 test_command_reading_stdin
 test_successful_output_never_on_stdout
 test_excerpt_first_failure_only

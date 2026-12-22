@@ -26,6 +26,7 @@
 - Stdout limits: ≤ 25 lines and ≤ 3,072 bytes. Excerpt: last 15 lines of the first failing command, prefix `| `, each ≤ 160 bytes, nonprinting control chars stripped, terminator `--- end excerpt ---` always printed.
 - Exit codes: 0 = PASS, 1 = FAIL, 3 = ERROR. Child 126/127 → ERROR (run stops); any other non-zero child exit (including 2) → FAIL.
 - Every `ERROR:` reason is single-line, ≤ 200 bytes. `TMPDIR` (resolved, absolute) must not contain a newline and must be ≤ 512 bytes. The resolved absolute value is exported as `TMPDIR` before the `cd` to the repo root, so child commands see the same directory even when the caller passed a relative `TMPDIR`.
+- Stopped commands: if `wait` returns because the command's job is stopped (detected with `jobs -sp`, Bash 3.2-compatible), the runner terminates and reaps that process group (`TERM` + `CONT`, grace, `KILL`) before the next command starts, and records it as FAIL with the `wait` status. Leftover background processes of a command that exited normally are still not waited for or killed.
 - Cancellation: `TERM`/`INT` → `TERM` to the command's process group, up to 5 s grace, then `KILL`; exit 3. Traps disabled before the verdict is printed; exactly one unprefixed `VERDICT:` line ever.
 - Skill acceptance rule: accept only `0/PASS`, `1/FAIL`, `3/ERROR` with exactly one unprefixed `VERDICT:` from a completed task; anything else is ERROR and dispatches no fix.
 - Loop limit: at most 3 consecutive FAIL rounds per skill invocation, then ask the user.
@@ -94,6 +95,7 @@
   - `results replaced by a directory mid-run` (`feature: d=$(ls -d "$TMPDIR"/sdd-tests.*); rm -f "$d/results"; mkdir "$d/results"`, then a second command) → `R_RC=3`, never `VERDICT: PASS`.
   - `command leaving a background process` (`feature: sleep 30 & echo started`) → runner finishes in under 5 s.
   - `command reading stdin` (`feature: cat`) → PASS in under 5 s.
+  - `command that stops itself` (`feature: echo $$ > "$PIDF"; kill -STOP $$`, then `feature: <check that pid in $PIDF is gone>`, then `full: true`) → A1 FAIL, A2 PASS (the stopped group was gone before A2 started), `R_RC=1`, finishes in under 10 s.
   - `runtime ERROR stdout` is only `RUN:`, `ERROR: …`, `VERDICT: ERROR`.
 - [ ] **Step 2: Run** the test file — Expected: new tests FAIL.
 - [ ] **Step 3: Implement** `run_cmd`: start `bash -o pipefail -c "$cmd" </dev/null >"$RUN_DIR/$id.out" 2>&1 &` under `set -m`, record the job pid as the current process group, `wait` for it; append to `results` with an explicit failure check (any failed runner-side write → `OUTCOME=ERROR`). After creating the run dir: copy the commands file into it, write `$$` to `pid`, `exec 2>>"$RUN_DIR/runner.err"`, print `RUN: <dir>` immediately. Phase logic and classification exactly as in Global Constraints. Temporary summary printer (Task 3 replaces it) prints the `PHASE`/`FAILED`/`VERDICT` lines.
