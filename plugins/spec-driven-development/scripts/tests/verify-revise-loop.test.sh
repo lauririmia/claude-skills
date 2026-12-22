@@ -1299,7 +1299,7 @@ pc_case() {
     eval "$3" >/dev/null 2>&1
     check_postconditions "$1" 2>/dev/null
     printf '%s %s' "$?" "${POST_PHASE:--}" > "$TEST_ROOT/pcres"
-    cat "$ACCEPTED_FEATURE_FILE" > "$TEST_ROOT/pcacc"
+    cat "$ACCEPTED_FEATURE_FILE" > "$TEST_ROOT/pcacc" 2>/dev/null
   )
   PC_RC=$(cut -d' ' -f1 "$TEST_ROOT/pcres")
   PC_PHASE=$(cut -d' ' -f2 "$TEST_ROOT/pcres")
@@ -2172,8 +2172,8 @@ test_e2e_issue_log_discrepancies() {
   assert_eq 1 "$E_RC" "e2e log gate fail: exit 1"
   e2e_log_has "e2e log gate fail: status" "Discrepancies remain"
   e2e_log_has "e2e log gate fail: reason" "verify found no blocking issues but tests fail"
-  assert_true "e2e log gate fail: failed command listed" "$(grep -q '`false`\|false' "$E_LOGFILE"; echo $?)"
-  assert_true "e2e log gate fail: run dir" "$(grep -q 'run dir\|run-tests\|sdd' "$E_LOGFILE"; echo $?)"
+  e2e_log_has "e2e log gate fail: failed command bullet" 'Failed test command (exit 1): `false`'
+  assert_true "e2e log gate fail: run dir path is a real run dir" "$([ -f "$(sed -n 's/.*(run dir: \(.*\))$/\1/p' "$E_LOGFILE" | head -n 1)/results" ]; echo $?)"
   assert_false "e2e log gate fail: no unavailable note" "$(grep -q 'unavailable' "$E_LOGFILE"; echo $?)"
   # tests failing after revise: unverified note
   il_e2e_setup
@@ -2236,6 +2236,31 @@ b
   e2e_log_unchanged "e2e two headings: log untouched"
 }
 
+
+# Dismissed issues of an earlier iteration still appear when the run later stops with exit 1.
+test_e2e_issue_log_dismissed_across_iterations() {
+  il_e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug\nSDD-LOOP-ISSUE: 2 P2 src/c.sh a doubtful thing')"
+  fake_hook 2 'echo fixed > fix.txt'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED repaired\nSDD-LOOP-DISPOSITION: 2 NOT_REAL works as designed\nSDD-LOOP-REVISED: 1 1 2\n'
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/b.sh another bug')"
+  e2e_run --max 2
+  assert_eq 1 "$E_RC" "e2e log dismissed+fixed: exit 1"
+  e2e_log_has "e2e log dismissed+fixed: status" "Discrepancies remain"
+  e2e_log_has "e2e log dismissed+fixed: label" "dismissed by investigation, pending developer decision"
+  e2e_log_has "e2e log dismissed+fixed: issue" "a doubtful thing"
+  e2e_log_has "e2e log dismissed+fixed: reason" "works as designed"
+  assert_false "e2e log dismissed+fixed: fixed issue not dismissed" "$(grep 'dismissed by' "$E_LOGFILE" | grep -q 'a bug'; echo $?)"
+}
+
+
+test_cleanup_removes_issue_log_tmp() {
+  local r
+  r=$(mk_loop_repo); : > "$r/leftover.tmp"
+  rrun "$r" 'ISSUE_LOG_TMP="$REPO_ROOT/leftover.tmp"; cleanup_resources'
+  assert_true "cleanup_resources removes the issue-log temp file" "$([ ! -e "$r/leftover.tmp" ]; echo $?)"
+}
+
 # The stop record fails after the commit point: exit 2, EXIT line still printed,
 # the log stays updated (the documented case).
 test_finalize_record_failure_after_commit() {
@@ -2269,6 +2294,8 @@ test_render_verification
 test_e2e_issue_log_success
 test_e2e_issue_log_discrepancies
 test_e2e_issue_log_untouched_cases
+test_e2e_issue_log_dismissed_across_iterations
+test_cleanup_removes_issue_log_tmp
 test_finalize_record_failure_after_commit
 test_finalize_interrupt_after_commit
 

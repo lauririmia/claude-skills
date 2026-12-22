@@ -315,6 +315,10 @@ emit_run() {
 # cleanup_resources: idempotent; releases the lock and removes the temp dir.
 cleanup_resources() {
   release_lock
+  if [ -n "${ISSUE_LOG_TMP:-}" ]; then
+    rm -f "$ISSUE_LOG_TMP"
+    ISSUE_LOG_TMP=""
+  fi
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
@@ -671,6 +675,7 @@ update_issue_log() {
   dir=$(dirname "$log"); base=$(basename "$log")
   tmp=$(mktemp "$dir/.$base.XXXXXX" 2>/dev/null) \
     || { _vrl_err "cannot create a temporary file next to '$log'"; return 2; }
+  ISSUE_LOG_TMP=$tmp
   body=$(render_verification "$outcome")
   state=before; eol=""; pend=""
   {
@@ -718,6 +723,7 @@ update_issue_log() {
     rm -f "$tmp"
     _vrl_err "cannot replace the issue log '$log'"; return 2
   fi
+  ISSUE_LOG_TMP=""
   return 0
 }
 
@@ -1810,6 +1816,8 @@ iteration() {
   IT_REVISE="n/a"; IT_CHANGED="$d/iter.$k.changed"; IT_TEST="n/a"
   LOOP_FIXED_FILE="$d/fixed.lst"
   [ -e "$LOOP_FIXED_FILE" ] || : > "$LOOP_FIXED_FILE"
+  LOOP_DISMISSED_FILE="$d/dismissed.lst"
+  [ -e "$LOOP_DISMISSED_FILE" ] || : > "$LOOP_DISMISSED_FILE"
   : > "$IT_BLK"; : > "$IT_P3"; : > "$IT_CHANGED"
   errf="$d/iter.$k.validate.err"
   # 1. Verify.
@@ -1903,15 +1911,14 @@ iteration() {
   IT_REVISE="fixed $R_FIXED / not real $R_NOT_REAL / total $R_TOTAL"
   LOOP_REVISE_RAN=1
   _iter_fixed "$issues" "$R_DISP_FILE" "$LOOP_FIXED_FILE" || _iter_stop 2 "cannot record the fixed issues" revise
+  { _iter_dismissed "$issues" "$R_DISP_FILE" "$d/iter.$k.dismissed" \
+    && cat "$d/iter.$k.dismissed" >> "$LOOP_DISMISSED_FILE"; } || _iter_stop 2 "cannot list the dismissed issues" revise
   [ -f "$post" ] || _iter_stop 2 "cannot fingerprint the repository after revise" fingerprint
   # 7. Outcomes.
   if [ "$R_FIXED" = 0 ]; then
     # Without changes there is nothing unverified to point at.
     [ -s "$IT_CHANGED" ] || UNVERIFIED_REVISE_K=""
     _iter_report
-    _iter_dismissed "$issues" "$R_DISP_FILE" "$d/iter.$k.dismissed" \
-      || _iter_stop 2 "cannot list the dismissed issues" revise
-    LOOP_DISMISSED_FILE="$d/iter.$k.dismissed"
     report_write "- Issues dismissed by investigation, pending developer decision:
 $(_report_list "$d/iter.$k.dismissed")"
     _iter_stop 1 "no confirmed defects" revise
