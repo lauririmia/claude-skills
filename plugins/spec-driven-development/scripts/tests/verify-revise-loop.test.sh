@@ -1396,4 +1396,275 @@ test_write_commands_file
 test_run_tests_gate
 test_run_tests_gate_real_runner
 
+# --- Task 9: protocol validation, decision, repetition ---
+
+# vv <text>: write <text> (printf %b) to a file and run validate_verify_response.
+# Sets VV_RC, VV_ERR; issues land in $TEST_ROOT/vv.issues.
+vv() {
+  printf '%b' "$1" > "$TEST_ROOT/vv.out"
+  VV_ERR=$(validate_verify_response "$TEST_ROOT/vv.out" "$TEST_ROOT/vv.issues" 2>&1 >/dev/null)
+  validate_verify_response "$TEST_ROOT/vv.out" "$TEST_ROOT/vv.issues" >/dev/null 2>&1
+  VV_RC=$?
+}
+
+test_gen_uuid() {
+  local u fb
+  u=$(gen_uuid)
+  assert_eq "0" "$?" "gen_uuid: status"
+  case "$u" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) u=ok ;;
+    *) u=bad ;;
+  esac
+  assert_eq "ok" "$u" "gen_uuid: format"
+  fb="$TEST_ROOT/uufake"
+  mkdir -p "$fb"
+  printf '#!/bin/sh\nexit 1\n' > "$fb/uuidgen"
+  chmod +x "$fb/uuidgen"
+  u=$(PATH="$fb:$PATH" SDD_LOOP_UUID_PROC="$TEST_ROOT/nonexistent" gen_uuid)
+  assert_eq "0" "$?" "gen_uuid: od fallback status"
+  case "$u" in
+    ????????-????-4???-[89ab]???-????????????) u=ok ;;
+    *) u="bad:$u" ;;
+  esac
+  assert_eq "ok" "$u" "gen_uuid: od fallback has v4 and variant bits"
+  printf '#!/bin/sh\nexit 1\n' > "$fb/od"
+  chmod +x "$fb/od"
+  PATH="$fb:$PATH" SDD_LOOP_UUID_PROC="$TEST_ROOT/nonexistent" gen_uuid >/dev/null 2>&1
+  assert_eq "2" "$?" "gen_uuid: all sources failing returns 2"
+}
+
+test_validate_verify_accept() {
+  BASE_NAME=main BASE_COMMIT=abc123
+  vv 'report text\nSDD-LOOP-BASE: main abc123\nSDD-LOOP-ISSUE: 1 P1 src/a.sh bad thing\nSDD-LOOP-ISSUE: 2 DOD item%201 second one\nSDD-LOOP-VERDICT: REVISE\n'
+  assert_eq "0" "$VV_RC" "verify: REVISE accepted"
+  assert_eq "REVISE" "$V_VERDICT" "verify: verdict"
+  assert_eq "main" "$V_BASE_NAME" "verify: base name"
+  assert_eq "abc123" "$V_BASE_COMMIT" "verify: base commit"
+  assert_eq "1 P1 src/a.sh bad thing
+2 DOD item%201 second one" "$(cat "$TEST_ROOT/vv.issues")" "verify: issues file"
+  vv 'ok\nSDD-LOOP-BASE: main abc123\nSDD-LOOP-VERDICT: PASS\n'
+  assert_eq "0 PASS" "$VV_RC $V_VERDICT" "verify: PASS without issues"
+  assert_eq "" "$(cat "$TEST_ROOT/vv.issues")" "verify: PASS issues file empty"
+  vv 'x\nSDD-LOOP-BASE: main abc123\nSDD-LOOP-ISSUE: 1 P3 a nit\nSDD-LOOP-VERDICT: REVISE\n'
+  assert_eq "0 REVISE" "$VV_RC $V_VERDICT" "verify: REVISE with P3 only accepted"
+  vv 'x\nSDD-LOOP-BASE: main abc123\nSDD-LOOP-VERDICT: PASS'
+  assert_eq "0" "$VV_RC" "verify: no trailing newline"
+  vv 'x\r\nSDD-LOOP-BASE: main abc123\r\nSDD-LOOP-ISSUE: 1 P2 k t\r\nSDD-LOOP-VERDICT: REVISE\r\n\r\n'
+  assert_eq "0 REVISE" "$VV_RC $V_VERDICT" "verify: CRLF marker lines and trailing blank lines"
+  assert_eq "1 P2 k t" "$(cat "$TEST_ROOT/vv.issues")" "verify: CR stripped from title"
+  vv 'x\n  quoted: SDD-LOOP-ISSUE: 9 X y\nSDD-LOOP-BASE: main abc123\nSDD-LOOP-VERDICT: PASS\n'
+  assert_eq "0" "$VV_RC" "verify: marker not at line start is prose"
+  vv 'SDD-LOOP-VERDICT: ERROR base not found\n'
+  assert_eq "0 ERROR|base not found|" "$VV_RC $V_VERDICT|$V_REASON|$V_BASE_NAME" "verify: ERROR without BASE accepted"
+  vv 'SDD-LOOP-BASE: main abc123\nSDD-LOOP-VERDICT: ERROR codex down\n'
+  assert_eq "0 ERROR|codex down|main" "$VV_RC $V_VERDICT|$V_REASON|$V_BASE_NAME" "verify: ERROR with BASE accepted"
+}
+
+test_validate_verify_reject() {
+  BASE_NAME=main BASE_COMMIT=abc123
+  local b='SDD-LOOP-BASE: main abc123\n'
+  vv "x\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: PASS without BASE rejected"
+  vv "${b}${b}SDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: BASE twice rejected"
+  vv "SDD-LOOP-ISSUE: 1 P1 k t\n${b}SDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: BASE after issues rejected"
+  vv "SDD-LOOP-BASE: other abc123\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: BASE name mismatch rejected"
+  vv "SDD-LOOP-BASE: main def456\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: BASE commit mismatch rejected"
+  vv "SDD-LOOP-BASE: main\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: BASE missing commit rejected"
+  vv "SDD-LOOP-BASE: main abc123 extra\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: BASE extra token rejected"
+  vv "${b}SDD-LOOP-NOTE: x\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: stray SDD-LOOP-NOTE rejected"
+  vv "${b}prose\nSDD-LOOP-ISSUE: 7 P1 k quoted in prose\nmore prose\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: quoted ISSUE with bad ordinal mid-prose rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 k t\nSDD-LOOP-ISSUE: 3 P1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: ordinal gap rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 k t\nSDD-LOOP-ISSUE: 1 P1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: duplicate ordinal rejected"
+  vv "${b}SDD-LOOP-ISSUE: 2 P1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: ordinals not starting at 1 rejected"
+  vv "${b}SDD-LOOP-ISSUE: 01 P1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: leading-zero ordinal rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P4 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: bad TYPE rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 p1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: lowercase TYPE rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 a:b t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: unencoded KEY byte rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 a%zzb t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: bad percent escape rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 a%2 t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: truncated percent escape rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 k\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: empty title rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1 P1 k \nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: blank title rejected"
+  vv "${b}SDD-LOOP-ISSUE: 10000 P1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: 5-digit ordinal rejected"
+  vv "${b}SDD-LOOP-ISSUE: 1  P1 k t\nSDD-LOOP-VERDICT: REVISE\n"
+  assert_eq "2" "$VV_RC" "verify: double space rejected"
+  vv "${b}SDD-LOOP-VERDICT: PASS\ntrailing prose\n"
+  assert_eq "2" "$VV_RC" "verify: verdict not last rejected"
+  vv "${b}SDD-LOOP-VERDICT: PASS\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: verdict twice rejected"
+  vv "${b}prose\n"
+  assert_eq "2" "$VV_RC" "verify: no verdict rejected"
+  vv "${b}SDD-LOOP-VERDICT: MAYBE\n"
+  assert_eq "2" "$VV_RC" "verify: unknown verdict rejected"
+  vv "${b}SDD-LOOP-VERDICT:PASS\n"
+  assert_eq "2" "$VV_RC" "verify: verdict without space rejected"
+  vv ""
+  assert_eq "2" "$VV_RC" "verify: empty response rejected"
+  vv "${b}SDD-LOOP-DISPOSITION: 1 FIXED x\nSDD-LOOP-VERDICT: PASS\n"
+  assert_eq "2" "$VV_RC" "verify: revise marker rejected"
+  case "$VV_ERR" in *rror*|*SDD-LOOP*|*protocol*) vv=ok ;; *) vv="no msg: $VV_ERR" ;; esac
+  assert_eq "ok" "$vv" "verify: rejection explains on stderr"
+}
+
+test_key_decode() {
+  assert_eq "a/b.c-d_e" "$(key_decode 'a/b.c-d_e')" "key_decode: plain"
+  assert_eq "a/b" "$(key_decode 'a%2Fb')" "key_decode: %2F"
+  assert_eq "100%" "$(key_decode '100%25')" "key_decode: %25"
+  assert_eq "%41" "$(key_decode '%2541')" "key_decode: encoded percent is not decoded twice"
+  assert_eq "a b:c" "$(key_decode 'a%20b%3ac')" "key_decode: space and colon, lowercase hex"
+  assert_eq "ünï" "$(key_decode '%C3%BCn%C3%AF')" "key_decode: utf-8 bytes"
+}
+
+test_decide_blocking() {
+  local f="$TEST_ROOT/dec.issues"
+  BASE_NAME=main BASE_COMMIT=abc123
+  V_VERDICT=REVISE
+  printf '1 P1 a t\n2 P3 b t\n3 DOD x%%20y t\n4 PLAN plan t\n5 P0 c t\n6 P2 d t\n' > "$f"
+  decide_blocking "$f"
+  assert_eq "0" "$?" "decide: REVISE with blocking"
+  assert_eq "1 P1 a t
+3 DOD x%20y t
+4 PLAN plan t
+5 P0 c t
+6 P2 d t" "$(cat "$BLOCKING_FILE")" "decide: blocking lines exclude P3"
+  printf '1 P3 b t\n' > "$f"
+  decide_blocking "$f"
+  assert_eq "0" "$?" "decide: REVISE with P3 only"
+  assert_eq "" "$(cat "$BLOCKING_FILE")" "decide: P3 only has no blocking"
+  : > "$f"
+  decide_blocking "$f" 2>/dev/null
+  assert_eq "2" "$?" "decide: REVISE with no issues is a protocol error"
+  V_VERDICT=PASS
+  printf '1 P1 a t\n' > "$f"
+  decide_blocking "$f" 2>/dev/null
+  assert_eq "2" "$?" "decide: PASS with blocking is a protocol error"
+  printf '1 P3 a t\n' > "$f"
+  decide_blocking "$f"
+  assert_eq "0" "$?" "decide: PASS with P3 only"
+  : > "$f"
+  decide_blocking "$f"
+  assert_eq "0" "$?" "decide: PASS with no issues"
+  assert_eq "" "$(cat "$BLOCKING_FILE")" "decide: PASS blocking empty"
+}
+
+test_repetition() {
+  local f="$TEST_ROOT/rep.issues" s r
+  TMP_DIR="$TEST_ROOT/rep.tmp"
+  rm -rf "$TMP_DIR"
+  mkdir -p "$TMP_DIR"
+  printf '1 P1 b t1\n2 P3 z nit\n3 DOD a t2\n4 P1 b dup\n' > "$f"
+  s=$(blocking_key_set "$f")
+  assert_eq "DOD a
+P1 b" "$s" "key set: blocking only, sorted, unique"
+  printf '%s\n' "$s" > "$TMP_DIR/keyset.1"
+  printf 'P1 b\nP2 c\n' > "$TMP_DIR/keyset.2"
+  printf 'P0 q\n' > "$TMP_DIR/keyset.3"
+  printf 'P2 c\nP1 b\n' > "$TEST_ROOT/cur.set"
+  r=$(repeat_of "$TEST_ROOT/cur.set" 4)
+  assert_eq "none" "$r" "repeat_of: no match"
+  printf 'P0 q\n' > "$TEST_ROOT/cur.set"
+  assert_eq "3" "$(repeat_of "$TEST_ROOT/cur.set" 4)" "repeat_of: k-1 is a repeat"
+  printf 'DOD a\nP1 b\n' > "$TEST_ROOT/cur.set"
+  assert_eq "1" "$(repeat_of "$TEST_ROOT/cur.set" 4)" "repeat_of: j<k-1 is oscillation"
+  assert_eq "none" "$(repeat_of "$TEST_ROOT/cur.set" 1)" "repeat_of: first iteration"
+  assert_eq "1" "$(repeat_of "$TEST_ROOT/cur.set" 2)" "repeat_of: k=2 compares with 1"
+  printf 'P1 bb\n' > "$TEST_ROOT/cur.set"
+  assert_eq "none" "$(repeat_of "$TEST_ROOT/cur.set" 4)" "repeat_of: prefix is not equal"
+  : > "$f"
+  assert_eq "" "$(blocking_key_set "$f")" "key set: empty"
+}
+
+# vr <text>: validate_revise_response against $TEST_ROOT/vr.blocking.
+vr() {
+  printf '%b' "$1" > "$TEST_ROOT/vr.out"
+  VR_ERR=$(validate_revise_response "$TEST_ROOT/vr.out" "$TEST_ROOT/vr.blocking" 2>&1 >/dev/null)
+  validate_revise_response "$TEST_ROOT/vr.out" "$TEST_ROOT/vr.blocking" >/dev/null 2>&1
+  VR_RC=$?
+}
+
+test_validate_revise() {
+  printf '1 P1 a t\n3 DOD x t\n4 P2 y t\n' > "$TEST_ROOT/vr.blocking"
+  vr 'did things\nSDD-LOOP-DISPOSITION: 1 FIXED fixed it\nSDD-LOOP-DISPOSITION: 4 NOT_REAL not a bug here\nSDD-LOOP-DISPOSITION: 3 FIXED done\nSDD-LOOP-REVISED: 2 1 3\n'
+  assert_eq "0" "$VR_RC" "revise: accepted"
+  assert_eq "2 1 3" "$R_FIXED $R_NOT_REAL $R_TOTAL" "revise: counts"
+  assert_eq "1 FIXED fixed it
+3 FIXED done
+4 NOT_REAL not a bug here" "$(LC_ALL=C sort -n "$R_DISP_FILE")" "revise: dispositions file"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\r\nSDD-LOOP-DISPOSITION: 3 FIXED b\r\nSDD-LOOP-DISPOSITION: 4 FIXED c\r\nSDD-LOOP-REVISED: 3 0 3\r\n\r\n'
+  assert_eq "0" "$VR_RC" "revise: CRLF accepted"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 3'
+  assert_eq "0" "$VR_RC" "revise: no trailing newline"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 2 1 3\n'
+  assert_eq "2" "$VR_RC" "revise: FIXED count mismatch rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 NOT_REAL b\nSDD-LOOP-DISPOSITION: 4 NOT_REAL c\nSDD-LOOP-REVISED: 1 1 3\n'
+  assert_eq "2" "$VR_RC" "revise: NOT_REAL count mismatch rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 4\n'
+  assert_eq "2" "$VR_RC" "revise: total mismatch rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-REVISED: 2 0 2\n'
+  assert_eq "2" "$VR_RC" "revise: missing disposition rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-DISPOSITION: 2 FIXED d\nSDD-LOOP-REVISED: 4 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: disposition for non-blocking ordinal rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: duplicate disposition rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: empty reason rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 DONE a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 2 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: unknown disposition kind rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 3\nprose\n'
+  assert_eq "2" "$VR_RC" "revise: REVISED not last rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 3\nSDD-LOOP-REVISED: 3 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: REVISED twice rejected"
+  vr 'SDD-LOOP-REVISED: 3 0 3\nSDD-LOOP-DISPOSITION: 1 FIXED a\n'
+  assert_eq "2" "$VR_RC" "revise: disposition after REVISED rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\n'
+  assert_eq "2" "$VR_RC" "revise: no REVISED rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 03\n'
+  assert_eq "2" "$VR_RC" "revise: leading-zero count rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-DISPOSITION: 3 FIXED b\nSDD-LOOP-DISPOSITION: 4 FIXED c\nSDD-LOOP-REVISED: 3 0 10000\n'
+  assert_eq "2" "$VR_RC" "revise: 5-digit count rejected"
+  vr 'SDD-LOOP-DISPOSITION: 1 FIXED a\nSDD-LOOP-NOTE: x\nSDD-LOOP-REVISED: 1 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: stray SDD-LOOP line rejected"
+  vr 'SDD-LOOP-DISPOSITION: x FIXED a\nSDD-LOOP-REVISED: 0 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: non-numeric ordinal rejected"
+  vr 'SDD-LOOP-VERDICT: PASS\nSDD-LOOP-REVISED: 0 0 0\n'
+  assert_eq "2" "$VR_RC" "revise: verify marker rejected"
+  vr 'blah\nSDD-LOOP-REVISED: ERROR cannot build\n'
+  assert_eq "2" "$VR_RC" "revise: REVISED ERROR returns 2"
+  assert_eq "cannot build" "$R_REASON" "revise: ERROR reason"
+  case "$VR_ERR" in *"cannot build"*) vr=ok ;; *) vr="no reason: $VR_ERR" ;; esac
+  assert_eq "ok" "$vr" "revise: ERROR reason on stderr"
+  vr 'SDD-LOOP-REVISED: 0 0 3\n'
+  assert_eq "2" "$VR_RC" "revise: zero dispositions with blocking rejected"
+  : > "$TEST_ROOT/vr.blocking"
+  vr 'SDD-LOOP-REVISED: 0 0 0\n'
+  assert_eq "0" "$VR_RC" "revise: empty blocking with 0 0 0 accepted"
+}
+
+test_gen_uuid
+test_validate_verify_accept
+test_validate_verify_reject
+test_key_decode
+test_decide_blocking
+test_repetition
+test_validate_revise
+
 test_summary

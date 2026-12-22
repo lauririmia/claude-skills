@@ -1113,6 +1113,341 @@ check_postconditions() {
   return 0
 }
 
+# gen_uuid: print a lowercase v4 UUID. Sources, in order: uuidgen, the kernel's
+# $SDD_LOOP_UUID_PROC (default /proc/sys/kernel/random/uuid), 16 bytes of
+# /dev/urandom via od with the v4 version and variant bits set. Returns 2 when
+# none yields a valid UUID.
+_vrl_uuid_ok() {
+  case "$1" in
+    ????????-????-????-????-????????????) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[!0-9a-f-]*) return 1 ;;
+  esac
+  return 0
+}
+
+gen_uuid() {
+  local u b v8
+  u=$(uuidgen 2>/dev/null | tr 'A-F' 'a-f' | tr -d '\n')
+  if _vrl_uuid_ok "$u"; then printf '%s\n' "$u"; return 0; fi
+  u=$({ tr 'A-F' 'a-f' < "${SDD_LOOP_UUID_PROC:-/proc/sys/kernel/random/uuid}"; } 2>/dev/null | tr -d '\n')
+  if _vrl_uuid_ok "$u"; then printf '%s\n' "$u"; return 0; fi
+  b=$(od -An -v -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  case "$b" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) _vrl_err "cannot generate a session id (no uuidgen, /proc uuid or od)"; return 2 ;;
+  esac
+  # byte 6 (chars 13-14): high nibble 4; byte 8 (chars 17-18): high bits 10.
+  v8=$(printf '%x' $(( (0x${b:16:2} & 0x3f) | 0x80 )))
+  u="${b:0:8}-${b:8:4}-4${b:13:3}-${v8}${b:18:2}-${b:20:12}"
+  printf '%s\n' "$u"
+  return 0
+}
+
+# _vrl_count_ok <s>: 0 when <s> is a 1-4 digit decimal without leading zeros
+# (checked as a string, before any arithmetic).
+_vrl_count_ok() {
+  case "$1" in
+    ""|*[!0-9]*) return 1 ;;
+    0) return 0 ;;
+    0*) return 1 ;;
+  esac
+  [ "${#1}" -le 4 ]
+}
+
+# _vrl_blank <s>: 0 when <s> is empty or only whitespace.
+_vrl_blank() {
+  case "$1" in
+    *[![:space:]]*) return 1 ;;
+  esac
+  return 0
+}
+
+# _vrl_key_ok <key>: 0 when every byte outside [A-Za-z0-9._/-] is a %XX escape.
+_vrl_key_ok() {
+  local LC_ALL=C rest
+  [ -n "$1" ] || return 1
+  rest=$(printf '%s' "$1" | sed -e 's/%[0-9A-Fa-f][0-9A-Fa-f]//g')
+  case "$rest" in
+    *[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# key_decode <key>: write the percent-decoded bytes of <key> to stdout.
+key_decode() {
+  local LC_ALL=C rest="$1" hex pre
+  while :; do
+    case "$rest" in
+      *%[0-9A-Fa-f][0-9A-Fa-f]*) ;;
+      *) break ;;
+    esac
+    pre=${rest%%%[0-9A-Fa-f][0-9A-Fa-f]*}
+    printf '%s' "$pre"
+    hex=${rest:${#pre}+1:2}
+    printf "\\x$hex"
+    rest=${rest:${#pre}+3}
+  done
+  printf '%s' "$rest"
+}
+
+# validate_verify_response <stdout_file> <issues_out>: spec step 2. Sets
+# V_VERDICT (PASS|REVISE|ERROR), V_REASON, V_BASE_NAME, V_BASE_COMMIT and writes
+# "n TYPE KEY title" lines (KEY still encoded) to <issues_out>. Returns 0, or 2
+# on any protocol violation with the reason on stderr.
+validate_verify_response() {
+  local LC_ALL=C
+  local out="$1" issues="$2" line rest word r2 n expect=1 nbase=0 nverd=0
+  local last="" verdict_line="" type key title ok
+  V_VERDICT=""; V_REASON=""; V_BASE_NAME=""; V_BASE_COMMIT=""
+  : > "$issues" || { _vrl_err "cannot write $issues"; return 2; }
+  [ -f "$out" ] || { _vrl_err "protocol error: verify response missing"; return 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    _vrl_blank "$line" || last=$line
+    case "$line" in
+      SDD-LOOP-*) ;;
+      *) continue ;;
+    esac
+    case "$line" in
+      "SDD-LOOP-BASE: "*)
+        rest=${line#SDD-LOOP-BASE: }
+        case "$rest" in
+          *" "*) ;;
+          *) _vrl_err "protocol error: malformed SDD-LOOP-BASE line"; return 2 ;;
+        esac
+        word=${rest%% *}; r2=${rest#* }
+        case "$r2" in
+          ""|*" "*) _vrl_err "protocol error: malformed SDD-LOOP-BASE line"; return 2 ;;
+        esac
+        if [ "$nbase" -ne 0 ] || [ "$expect" -ne 1 ]; then
+          _vrl_err "protocol error: SDD-LOOP-BASE must appear exactly once, before the issues"
+          return 2
+        fi
+        if [ "$word" != "${BASE_NAME:-}" ] || [ "$r2" != "${BASE_COMMIT:-}" ]; then
+          _vrl_err "protocol error: SDD-LOOP-BASE '$word $r2' does not match the pinned base '${BASE_NAME:-} ${BASE_COMMIT:-}'"
+          return 2
+        fi
+        nbase=1; V_BASE_NAME=$word; V_BASE_COMMIT=$r2
+        ;;
+      "SDD-LOOP-ISSUE: "*)
+        rest=${line#SDD-LOOP-ISSUE: }
+        ok=1
+        case "$rest" in *" "*) ;; *) ok=0 ;; esac
+        if [ "$ok" = 1 ]; then
+          n=${rest%% *}; rest=${rest#* }
+          case "$rest" in *" "*) ;; *) ok=0 ;; esac
+        fi
+        if [ "$ok" = 1 ]; then
+          type=${rest%% *}; rest=${rest#* }
+          case "$rest" in *" "*) key=${rest%% *}; title=${rest#* } ;; *) key=$rest; title="" ;; esac
+          _vrl_count_ok "$n" || ok=0
+          [ "$n" = "$expect" ] || ok=0
+          case "$type" in PLAN|DOD|P0|P1|P2|P3) ;; *) ok=0 ;; esac
+          _vrl_key_ok "$key" || ok=0
+          ! _vrl_blank "$title" || ok=0
+        fi
+        if [ "$ok" != 1 ]; then
+          _vrl_err "protocol error: malformed or out-of-order SDD-LOOP-ISSUE line (expected ordinal $expect): $(printf '%s' "$line" | tr -d '\000-\037\177' | head -c 200)"
+          return 2
+        fi
+        printf '%s %s %s %s\n' "$n" "$type" "$key" "$title" >> "$issues"
+        expect=$((expect + 1))
+        ;;
+      "SDD-LOOP-VERDICT: "*)
+        nverd=$((nverd + 1))
+        verdict_line=$line
+        rest=${line#SDD-LOOP-VERDICT: }
+        word=${rest%% *}
+        case "$rest" in *" "*) r2=${rest#* } ;; *) r2="" ;; esac
+        case "$word" in
+          PASS|REVISE|ERROR) V_VERDICT=$word; V_REASON=$r2 ;;
+          *) _vrl_err "protocol error: unknown verdict '$word'"; return 2 ;;
+        esac
+        ;;
+      *)
+        _vrl_err "protocol error: unexpected or malformed SDD-LOOP line in the verify response"
+        return 2
+        ;;
+    esac
+  done < "$out"
+  if [ "$nverd" -ne 1 ]; then
+    _vrl_err "protocol error: SDD-LOOP-VERDICT must appear exactly once (found $nverd)"
+    return 2
+  fi
+  if [ "$last" != "$verdict_line" ]; then
+    _vrl_err "protocol error: SDD-LOOP-VERDICT must be the last non-empty line"
+    return 2
+  fi
+  if [ "$nbase" -eq 0 ] && [ "$V_VERDICT" != ERROR ]; then
+    _vrl_err "protocol error: SDD-LOOP-BASE is missing"
+    return 2
+  fi
+  return 0
+}
+
+# decide_blocking <issues_file>: spec step 3, using V_VERDICT. Sets BLOCKING_FILE
+# (<issues_file>.blocking: the PLAN/DOD/P0/P1/P2 lines). A PASS with blocking
+# issues, or a REVISE with no issue lines at all, returns 2.
+decide_blocking() {
+  local f="$1" n type rest total=0 blocking=0
+  BLOCKING_FILE="$f.blocking"
+  : > "$BLOCKING_FILE" || { _vrl_err "cannot write $BLOCKING_FILE"; return 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    total=$((total + 1))
+    n=${line%% *}; rest=${line#* }; type=${rest%% *}
+    case "$type" in
+      PLAN|DOD|P0|P1|P2) blocking=$((blocking + 1)); printf '%s\n' "$line" >> "$BLOCKING_FILE" ;;
+    esac
+  done < "$f"
+  if [ "${V_VERDICT:-}" = PASS ] && [ "$blocking" -gt 0 ]; then
+    _vrl_err "protocol error: verdict PASS with $blocking blocking issue(s)"
+    return 2
+  fi
+  if [ "${V_VERDICT:-}" = REVISE ] && [ "$total" -eq 0 ]; then
+    _vrl_err "protocol error: verdict REVISE without any issue line"
+    return 2
+  fi
+  return 0
+}
+
+# blocking_key_set <issues_file>: print the sorted unique "TYPE KEY" lines of
+# the blocking issues.
+blocking_key_set() {
+  local n type key
+  while read -r n type key _; do
+    case "$type" in
+      PLAN|DOD|P0|P1|P2) printf '%s %s\n' "$type" "$key" ;;
+    esac
+  done < "$1" | LC_ALL=C sort -u
+}
+
+# repeat_of <set_file> <k>: compare <set_file> (iteration k's key set) with
+# $TMP_DIR/keyset.<j> for j = k-1 down to 1; print the matching j (k-1 is a
+# repeat, lower is an oscillation) or "none".
+repeat_of() {
+  local set="$1" k="$2" j
+  j=$((k - 1))
+  if [ -s "$set" ]; then
+    while [ "$j" -ge 1 ]; do
+      if [ -f "$TMP_DIR/keyset.$j" ] && cmp -s "$set" "$TMP_DIR/keyset.$j"; then
+        printf '%s\n' "$j"
+        return 0
+      fi
+      j=$((j - 1))
+    done
+  fi
+  printf 'none\n'
+}
+
+# validate_revise_response <stdout_file> <blocking_file>: spec step 6. Sets
+# R_FIXED, R_NOT_REAL, R_TOTAL, R_REASON, R_DISP_FILE (<stdout_file>.dispositions,
+# "n FIXED|NOT_REAL reason" lines). Returns 0, or 2 on a protocol violation or
+# "SDD-LOOP-REVISED: ERROR <reason>" (reason on stderr and in R_REASON).
+validate_revise_response() {
+  local LC_ALL=C
+  local out="$1" blk="$2" line rest n kind reason allowed="" seen=" " nblk=0
+  local ndisp=0 nfix=0 nnr=0 nrev=0 last="" revised_line="" f nr t extra a b
+  R_FIXED=""; R_NOT_REAL=""; R_TOTAL=""; R_REASON=""
+  R_DISP_FILE="$out.dispositions"
+  : > "$R_DISP_FILE" || { _vrl_err "cannot write $R_DISP_FILE"; return 2; }
+  while read -r a b; do
+    [ -n "$a" ] || continue
+    allowed="$allowed$a "
+    nblk=$((nblk + 1))
+  done < "$blk"
+  allowed=" $allowed"
+  [ -f "$out" ] || { _vrl_err "protocol error: revise response missing"; return 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    _vrl_blank "$line" || last=$line
+    case "$line" in
+      SDD-LOOP-*) ;;
+      *) continue ;;
+    esac
+    case "$line" in
+      "SDD-LOOP-DISPOSITION: "*)
+        rest=${line#SDD-LOOP-DISPOSITION: }
+        case "$rest" in
+          *" "*) n=${rest%% *}; rest=${rest#* } ;;
+          *) _vrl_err "protocol error: malformed SDD-LOOP-DISPOSITION line"; return 2 ;;
+        esac
+        case "$rest" in
+          *" "*) kind=${rest%% *}; reason=${rest#* } ;;
+          *) kind=$rest; reason="" ;;
+        esac
+        if ! _vrl_count_ok "$n" || { [ "$kind" != FIXED ] && [ "$kind" != NOT_REAL ]; } || _vrl_blank "$reason"; then
+          _vrl_err "protocol error: malformed SDD-LOOP-DISPOSITION line"
+          return 2
+        fi
+        case "$allowed" in
+          *" $n "*) ;;
+          *) _vrl_err "protocol error: disposition for ordinal $n, which is not a blocking issue"; return 2 ;;
+        esac
+        case "$seen" in
+          *" $n "*) _vrl_err "protocol error: duplicate disposition for ordinal $n"; return 2 ;;
+        esac
+        seen="$seen$n "
+        ndisp=$((ndisp + 1))
+        if [ "$kind" = FIXED ]; then nfix=$((nfix + 1)); else nnr=$((nnr + 1)); fi
+        printf '%s %s %s\n' "$n" "$kind" "$reason" >> "$R_DISP_FILE"
+        ;;
+      "SDD-LOOP-REVISED: "*)
+        nrev=$((nrev + 1))
+        revised_line=$line
+        rest=${line#SDD-LOOP-REVISED: }
+        case "$rest" in
+          ERROR|"ERROR "*)
+            case "$rest" in *" "*) R_REASON=${rest#* } ;; *) R_REASON="" ;; esac
+            ;;
+          *"  "*) _vrl_err "protocol error: malformed SDD-LOOP-REVISED line"; return 2 ;;
+          *)
+            f=""; nr=""; t=""; extra=""
+            IFS=' ' read -r f nr t extra <<EOF2
+$rest
+EOF2
+            if [ -n "$extra" ] || ! _vrl_count_ok "$f" || ! _vrl_count_ok "$nr" || ! _vrl_count_ok "$t"; then
+              _vrl_err "protocol error: malformed SDD-LOOP-REVISED line"
+              return 2
+            fi
+            R_FIXED=$f; R_NOT_REAL=$nr; R_TOTAL=$t
+            ;;
+        esac
+        ;;
+      *)
+        _vrl_err "protocol error: unexpected or malformed SDD-LOOP line in the revise response"
+        return 2
+        ;;
+    esac
+  done < "$out"
+  if [ "$nrev" -ne 1 ]; then
+    _vrl_err "protocol error: SDD-LOOP-REVISED must appear exactly once (found $nrev)"
+    return 2
+  fi
+  if [ "$last" != "$revised_line" ]; then
+    _vrl_err "protocol error: SDD-LOOP-REVISED must be the last non-empty line"
+    return 2
+  fi
+  case "$revised_line" in
+    "SDD-LOOP-REVISED: ERROR"|"SDD-LOOP-REVISED: ERROR "*)
+      _vrl_err "revise reported an error: ${R_REASON:-no reason given}"
+      return 2
+      ;;
+  esac
+  if [ "$ndisp" -ne "$nblk" ]; then
+    _vrl_err "protocol error: $ndisp disposition(s) for $nblk blocking issue(s)"
+    return 2
+  fi
+  if [ "$R_FIXED" != "$nfix" ] || [ "$R_NOT_REAL" != "$nnr" ] || [ "$R_TOTAL" != "$nblk" ]; then
+    _vrl_err "protocol error: SDD-LOOP-REVISED counts '$R_FIXED $R_NOT_REAL $R_TOTAL' do not match the dispositions '$nfix $nnr $nblk'"
+    return 2
+  fi
+  return 0
+}
+
 main() {
   case "${1:-}" in
     --help)
