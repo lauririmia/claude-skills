@@ -123,6 +123,21 @@ test_revise_loop_mode() {
   assert_true "revise/SKILL.md has a Loop mode section" $?
 }
 
+test_refine_skill() {
+  local f="$SKILLS_DIR/refine/SKILL.md" s
+  [ -f "$f" ]
+  assert_true "refine/SKILL.md exists" $?
+  grep -qx -- "name: refine" "$f"
+  assert_true "refine/SKILL.md has frontmatter name: refine" $?
+  for s in "--max" "[A-Za-z0-9._/-]+" "bypassPermissions" "trusted" "run_in_background" "120" \
+           "SDD-LOOP-RUN:" "SDD-LOOP-EXIT:" "## Run" "SIGKILL" "lock" "Romanian"; do
+    grep -qF -- "$s" "$f"
+    assert_true "refine/SKILL.md contains '$s'" $?
+  done
+  grep -qiF -- "does not finalize, merge or push" "$f"
+  assert_true "refine/SKILL.md states no finalize/merge/push" $?
+}
+
 test_loop_skill "$IMPLEMENT" "implement/SKILL.md"
 test_loop_skill "$REVISE" "revise/SKILL.md"
 test_revise_rereads_test_commands
@@ -133,5 +148,6 @@ test_implement_fix_stall_asks_user
 test_verification_nonzero_success_not_copied
 test_verify_loop_mode
 test_revise_loop_mode
+test_refine_skill
 
 test_summary
