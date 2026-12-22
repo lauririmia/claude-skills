@@ -1009,6 +1009,181 @@ test_run_tests_gate_real_runner() {
   ( cd "$d" && TMPDIR="$TEST_ROOT" run_tests_gate real2; printf '%s' "$T_VERDICT" > "$d/res" )
   assert_eq PASS "$(cat "$d/res")" "real runner: PASS"
 }
+# ---- change manifest ----
+mk_mrepo() {
+  local d
+  d=$(mk_repo)
+  git -C "$d" config user.email t@example.com
+  git -C "$d" config user.name T
+  git -C "$d" config commit.gpgsign false
+  printf 'one\n' > "$d/a.txt"
+  printf 'two\n' > "$d/b.txt"
+  git -C "$d" add a.txt b.txt
+  git -C "$d" commit -q -m init
+  printf '%s\n' "$d"
+}
+mf() { ( cd "$1" && write_manifest "$2" ); }
+# manifest_case <desc> <setup> <change>: the change must alter the manifest.
+manifest_case() {
+  local desc="$1" setup="$2" change="$3" d
+  d=$(mk_mrepo)
+  ( cd "$d" && eval "$setup" ) >/dev/null 2>&1
+  mf "$d" "$TEST_ROOT/m1"; assert_eq 0 "$?" "manifest $desc: first write"
+  ( cd "$d" && eval "$change" ) >/dev/null 2>&1
+  mf "$d" "$TEST_ROOT/m2"; assert_eq 0 "$?" "manifest $desc: second write"
+  if cmp -s "$TEST_ROOT/m1" "$TEST_ROOT/m2"; then
+    assert_eq differ same "manifest $desc changes the manifest"
+  else
+    assert_eq 0 0 "manifest $desc changes the manifest"
+  fi
+}
+test_manifest_basic() {
+  local d
+  d=$(mk_mrepo)
+  mf "$d" "$TEST_ROOT/m1"; mf "$d" "$TEST_ROOT/m2"
+  assert_true "identical state: same manifest" "$(cmp -s "$TEST_ROOT/m1" "$TEST_ROOT/m2"; echo $?)"
+  printf 'x\n' > "$d/u.txt"
+  mf "$d" "$TEST_ROOT/m1"; mf "$d" "$TEST_ROOT/m2"
+  assert_true "identical dirty state: same manifest" "$(cmp -s "$TEST_ROOT/m1" "$TEST_ROOT/m2"; echo $?)"
+  mkdir "$d/sub"
+  ( cd "$d/sub" && write_manifest "$TEST_ROOT/m3" )
+  rm "$d/u.txt"; rmdir "$d/sub"
+  printf 'x\n' > "$d/u.txt"
+  mf "$d" "$TEST_ROOT/m1"
+  assert_true "manifest from a subdirectory equals root manifest" "$(cmp -s "$TEST_ROOT/m1" "$TEST_ROOT/m3"; echo $?)"
+  manifest_case "edit" "" "echo more >> a.txt"
+  manifest_case "mode change" "" "chmod +x a.txt"
+  manifest_case "new untracked file" "" "echo n > new.txt"
+  manifest_case "deletion" "" "rm a.txt"
+  manifest_case "staging" "echo more >> a.txt" "git add a.txt"
+  manifest_case "rename" "" "git mv a.txt c.txt"
+  manifest_case "new commit" "" "git commit -q --allow-empty -m x"
+  manifest_case "symlink retarget" "ln -s t1 l; git add l; git commit -q -m l" "rm l; ln -s t2 l"
+  manifest_case "symlink target trailing newline" "ln -s t1 l; git add l; git commit -q -m l" "rm l; ln -s \$'t1\\n' l"
+  manifest_case "untracked content edit" "echo n > new.txt" "echo m > new.txt"
+}
+test_manifest_filenames() {
+  local d long hexlong
+  d=$(mk_mrepo)
+  printf 'x\n' > "$d/a b.txt"
+  printf 'x\n' > "$d/$(printf 't\tab')"
+  printf 'x\n' > "$d/$(printf 'nl\nx')"
+  mf "$d" "$TEST_ROOT/m1"
+  assert_eq 0 "$?" "special filenames: manifest ok"
+  assert_eq 0 "$(grep -c -v '^[A-Z] ' "$TEST_ROOT/m1")" "special filenames: one line per record"
+  long=$(printf 'a%.0s' $(seq 1 100))
+  printf 'x\n' > "$d/$long"
+  mf "$d" "$TEST_ROOT/m1"
+  hexlong=$(printf '61%.0s' $(seq 1 100))
+  assert_eq 0 "$(grep -c '\*' "$TEST_ROOT/m1")" "repeated blocks not collapsed"
+  grep -q "$hexlong" "$TEST_ROOT/m1"
+  assert_true "full repeated hex present" "$?"
+}
+test_manifest_bad_types() {
+  local d rc
+  d=$(mk_mrepo)
+  # git does not list untracked FIFOs/sockets, so replace a tracked file.
+  rm "$d/a.txt"; mkfifo "$d/a.txt"
+  mf "$d" "$TEST_ROOT/m1" 2>/dev/null; rc=$?
+  assert_eq 2 "$rc" "FIFO -> 2"
+  rm "$d/a.txt"; git -C "$d" checkout -q a.txt
+  if command -v python3 >/dev/null 2>&1; then
+    rm "$d/a.txt"
+    python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$d/a.txt" 2>/dev/null
+    if [ -S "$d/a.txt" ]; then
+      mf "$d" "$TEST_ROOT/m1" 2>/dev/null; rc=$?
+      assert_eq 2 "$rc" "socket -> 2"
+    fi
+    rm -f "$d/a.txt"; git -C "$d" checkout -q a.txt
+  fi
+  mf "$d" "$TEST_ROOT/m1" 2>/dev/null; rc=$?
+  assert_eq 0 "$rc" "clean again -> 0"
+  # dirty submodule
+  local s
+  s=$(mk_mrepo)
+  git -C "$d" -c protocol.file.allow=always submodule add -q "$s" subm >/dev/null 2>&1
+  git -C "$d" commit -q -m sub
+  mf "$d" "$TEST_ROOT/m1" 2>/dev/null; rc=$?
+  assert_eq 0 "$rc" "clean submodule -> 0"
+  echo dirt >> "$d/subm/a.txt"
+  mf "$d" "$TEST_ROOT/m1" 2>/dev/null; rc=$?
+  assert_eq 2 "$rc" "dirty submodule -> 2"
+}
+test_manifest_changed_paths() {
+  local d head out
+  d=$(mk_mrepo)
+  mf "$d" "$TEST_ROOT/m1"
+  head=$(git -C "$d" rev-parse HEAD)
+  echo more >> "$d/a.txt"
+  echo n > "$d/n.txt"
+  git -C "$d" add n.txt
+  git -C "$d" commit -q -m n
+  echo u > "$d/u.txt"
+  mf "$d" "$TEST_ROOT/m2"
+  out=$(cd "$d" && manifest_changed_paths "$TEST_ROOT/m1" "$TEST_ROOT/m2" "$head" | tr '\0' '\n')
+  assert_eq "a.txt
+n.txt
+u.txt" "$out" "changed paths: edits, new commit and untracked"
+  mf "$d" "$TEST_ROOT/m3"
+  out=$(cd "$d" && manifest_changed_paths "$TEST_ROOT/m2" "$TEST_ROOT/m3" "$(git rev-parse HEAD)" | tr '\0' '\n')
+  assert_eq "" "$out" "changed paths: none"
+  mf "$d" "$TEST_ROOT/m1"
+  printf 'x\n' > "$d/$(printf 'nl\nx')"
+  mf "$d" "$TEST_ROOT/m2"
+  ( cd "$d" && manifest_changed_paths "$TEST_ROOT/m1" "$TEST_ROOT/m2" "$(git rev-parse HEAD)" > "$TEST_ROOT/cp" )
+  printf 'nl\nx\0' > "$TEST_ROOT/cp.exp"
+  assert_true "changed paths: newline filename decoded" "$(cmp -s "$TEST_ROOT/cp" "$TEST_ROOT/cp.exp"; echo $?)"
+}
+# transition_case <setup> <change> -> sets TR_RC
+transition_case() {
+  local d
+  d=$(mk_mrepo)
+  ( cd "$d" && eval "$1" ) >/dev/null 2>&1
+  mf "$d" "$TEST_ROOT/m1"
+  ( cd "$d" && eval "$2" ) >/dev/null 2>&1
+  mf "$d" "$TEST_ROOT/m2"
+  manifest_verify_transition "$TEST_ROOT/m1" "$TEST_ROOT/m2"
+  TR_RC=$?
+}
+test_manifest_transition() {
+  transition_case "echo n > new.txt" ":"
+  assert_eq 0 "$TR_RC" "transition: unchanged"
+  transition_case "echo n > new.txt" "git add -N new.txt"
+  assert_eq 0 "$TR_RC" "transition: git add -N accepted"
+  transition_case "echo n > new.txt; echo m > two.txt" "git add -N new.txt two.txt"
+  assert_eq 0 "$TR_RC" "transition: several -N accepted"
+  transition_case ": > empty.txt" "git add -N empty.txt"
+  assert_eq 0 "$TR_RC" "transition: -N of an empty file accepted"
+  transition_case ": > empty.txt" "git add empty.txt"
+  assert_eq 1 "$TR_RC" "transition: git add of an empty file rejected"
+  transition_case "echo n > new.txt" "git add new.txt"
+  assert_eq 1 "$TR_RC" "transition: git add rejected"
+  transition_case "echo n > new.txt" "git add -N new.txt; echo more >> new.txt"
+  assert_eq 1 "$TR_RC" "transition: content change after -N rejected"
+  transition_case "echo n > new.txt" "git add -N new.txt; echo more >> a.txt"
+  assert_eq 1 "$TR_RC" "transition: -N plus another edit rejected"
+  transition_case "" "echo more >> a.txt"
+  assert_eq 1 "$TR_RC" "transition: edit rejected"
+  transition_case "echo n > new.txt" "git add -N new.txt; git commit -q --allow-empty -m x"
+  assert_eq 1 "$TR_RC" "transition: HEAD change rejected"
+  transition_case "echo n > new.txt" "git add -N new.txt; chmod +x new.txt"
+  assert_eq 1 "$TR_RC" "transition: mode change after -N rejected"
+}
+# extract_test_commands resets its outputs at entry; the gate's runner reads /dev/null.
+test_extract_resets_outputs() {
+  local d
+  d=$(mk_repo)
+  FEATURE_CMDS_FILE=stale; FULL_CMD=stale
+  extract_test_commands "$d/missing.md" 2>/dev/null
+  assert_eq "" "$FEATURE_CMDS_FILE" "extract: stale FEATURE_CMDS_FILE reset on failure"
+  assert_eq "" "$FULL_CMD" "extract: stale FULL_CMD reset on failure"
+}
+test_manifest_basic
+test_manifest_filenames
+test_manifest_bad_types
+test_manifest_changed_paths
+test_manifest_transition
+test_extract_resets_outputs
 test_extract_real_plan
 test_extract_ok_variants
 test_extract_malformed

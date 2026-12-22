@@ -571,6 +571,8 @@ install_traps() {
 # or 2 with the reason on stderr (the caller picks the phase: preflight/commands).
 extract_test_commands() {
   local plan="${1:-}" out line reason="" any_err="" dir
+  FEATURE_CMDS_FILE=""
+  FULL_CMD=""
   [ -f "$plan" ] && [ -r "$plan" ] || { _vrl_err "plan '$plan' is not readable"; return 2; }
   out=$(awk '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
@@ -709,7 +711,7 @@ run_tests_gate() {
   T_OUT_FILE="$dir/tests-$label.out"
   T_ERR_FILE="$dir/tests-$label.err"
   write_commands_file "$cmds" || return 0
-  bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds" > "$T_OUT_FILE" 2> "$T_ERR_FILE"
+  bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds" > "$T_OUT_FILE" 2> "$T_ERR_FILE" </dev/null
   rc=$?
   T_RUNDIR=$(sed -n 's/^RUN: //p' "$T_OUT_FILE" | head -n 1)
   case "$rc" in 0|1|3) ;; *) return 0 ;; esac
@@ -722,6 +724,172 @@ run_tests_gate() {
     '3:VERDICT: ERROR') T_VERDICT=ERROR ;;
   esac
   return 0
+}
+
+# ---- Change manifest ----------------------------------------------------------
+# Record lines (one per record, paths hex-encoded so they are newline-free):
+#   H <head|unborn>                        HEAD
+#   I <mode> <blob> <stage> <hexpath>      index entry (git ls-files -s)
+#   S <xy> <hexpath>                       status entry (blanks in xy shown as _)
+#   O <xy> <hexpath>                       rename/copy source of an S record
+#   W <hexpath> f <hash> x|n               regular file (executable bit)
+#   W <hexpath> l <hash>                   symlink (hash of the link target bytes)
+#   W <hexpath> -                          deleted
+# The file is sorted with LC_ALL=C sort.
+
+# _vrl_hex <string>: lower-case hex of the bytes, one line, no whitespace.
+_vrl_hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+
+# _vrl_unhex <hex>: prints the decoded bytes (no trailing newline added).
+_vrl_unhex() {
+  local fmt
+  fmt=$(printf '%s' "$1" | sed 's/../\\x&/g')
+  # shellcheck disable=SC2059
+  printf "$fmt"
+}
+
+# _vrl_manifest_body <top> <out>: runs in a subshell, leaves temp files at <out>.*.
+_vrl_manifest_body() {
+  local top="$1" out="$2" raw="$2.raw" lsf="$2.ls" stf="$2.st" gl="$2.gl"
+  local head rec meta path hp xy x y tag src h mode blob stage
+  cd "$top" || { _vrl_err "cannot cd to '$top'"; return 2; }
+  head=$(git rev-parse --verify -q HEAD 2>/dev/null) || head=unborn
+  printf 'H %s\n' "$head" > "$raw" || { _vrl_err "cannot write the manifest"; return 2; }
+  : > "$gl"
+  git ls-files -s -z > "$lsf" 2>/dev/null || { _vrl_err "git ls-files failed"; return 2; }
+  while IFS= read -r -d '' rec; do
+    meta=${rec%%$'\t'*}
+    path=${rec#*$'\t'}
+    set -- $meta
+    mode="$1" blob="${2:-}" stage="${3:-}"
+    hp=$(_vrl_hex "$path")
+    printf 'I %s %s %s %s\n' "$mode" "$blob" "$stage" "$hp" >> "$raw"
+    if [ "$mode" = 160000 ]; then printf '%s\n' "$hp" >> "$gl"; fi
+  done < "$lsf"
+  git status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none > "$stf" 2>/dev/null \
+    || { _vrl_err "git status failed"; return 2; }
+  while IFS= read -r -d '' rec; do
+    xy=${rec:0:2}
+    path=${rec:3}
+    x=${xy:0:1}
+    y=${xy:1:1}
+    tag=$(printf '%s' "$xy" | tr ' ' '_')
+    hp=$(_vrl_hex "$path")
+    printf 'S %s %s\n' "$tag" "$hp" >> "$raw"
+    case "$x$y" in
+      *R*|*C*)
+        IFS= read -r -d '' src || { _vrl_err "malformed git status output"; return 2; }
+        printf 'O %s %s\n' "$tag" "$(_vrl_hex "$src")" >> "$raw"
+        ;;
+    esac
+    if grep -qxF -- "$hp" "$gl"; then
+      _vrl_err "submodule '$path' is dirty"
+      return 2
+    fi
+    if [ -L "$path" ]; then
+      h=$(set -o pipefail; readlink -- "$path" | git hash-object --stdin 2>/dev/null) \
+        || { _vrl_err "cannot hash symlink '$path'"; return 2; }
+      printf 'W %s l %s\n' "$hp" "$h" >> "$raw"
+    elif [ -f "$path" ]; then
+      h=$(git hash-object --no-filters -- "$path" 2>/dev/null) \
+        || { _vrl_err "cannot hash '$path'"; return 2; }
+      if [ -x "$path" ]; then mode=x; else mode=n; fi
+      printf 'W %s f %s %s\n' "$hp" "$h" "$mode" >> "$raw"
+    elif [ -e "$path" ]; then
+      _vrl_err "unsupported file type: '$path'"
+      return 2
+    else
+      case "$xy" in
+        *D*) printf 'W %s -\n' "$hp" >> "$raw" ;;
+        *) _vrl_err "inconsistent snapshot: '$path' vanished"; return 2 ;;
+      esac
+    fi
+  done < "$stf"
+  LC_ALL=C sort "$raw" > "$out" 2>/dev/null || { _vrl_err "cannot sort the manifest"; return 2; }
+  return 0
+}
+
+# write_manifest <outfile>: writes the change manifest of the current worktree.
+# Returns 0, or 2 (phase "fingerprint") with the reason on stderr.
+write_manifest() {
+  local out="${1:-}" top rc
+  [ -n "$out" ] || { _vrl_err "write_manifest: no output path"; return 2; }
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || { _vrl_err "not inside a git worktree"; return 2; }
+  ( _vrl_manifest_body "$top" "$out" )
+  rc=$?
+  rm -f "$out.raw" "$out.ls" "$out.st" "$out.gl"
+  if [ "$rc" -ne 0 ]; then rm -f "$out"; return 2; fi
+  return 0
+}
+
+# _vrl_record_hexpaths <manifest>: hex paths mentioned by S/O/W/I records.
+_vrl_record_hexpaths() {
+  awk '$1 == "I" { print $5 } $1 == "S" || $1 == "O" { print $3 } $1 == "W" { print $2 }' "$1"
+}
+
+# manifest_changed_paths <old> <new> <old-head>: prints (NUL-delimited, unique)
+# the paths whose records differ between the manifests plus the paths of commits
+# made since <old-head>. Run it inside the worktree.
+manifest_changed_paths() {
+  local old="${1:-}" new="${2:-}" oldhead="${3:-}" tmp rec hp
+  tmp="${new}.chg.$$"
+  {
+    LC_ALL=C comm -3 "$old" "$new" | sed 's/^[[:space:]]*//' | LC_ALL=C sort > "$tmp.d"
+    _vrl_record_hexpaths "$tmp.d"
+    if [ -n "$oldhead" ] && [ "$oldhead" != unborn ]; then
+      git diff --name-only -z "$oldhead" HEAD 2>/dev/null | while IFS= read -r -d '' rec; do
+        _vrl_hex "$rec"
+        printf '\n'
+      done
+    fi
+  } | LC_ALL=C sort -u > "$tmp.h"
+  while IFS= read -r hp; do
+    [ -n "$hp" ] || continue
+    _vrl_unhex "$hp"
+    printf '\0'
+  done < "$tmp.h"
+  rm -f "$tmp.d" "$tmp.h"
+  return 0
+}
+
+# manifest_verify_transition <before> <after>: postcondition 3. Returns 0 when
+# the manifests are identical or differ only by git intent-to-add registrations
+# (status "??" -> " A", identical worktree record, one new empty-blob stage-0
+# index entry), else 1.
+manifest_verify_transition() {
+  local before="${1:-}" after="${2:-}" t hp wb wa ia empty n
+  cmp -s "$before" "$after" && return 0
+  t="${after}.tr.$$"
+  : > "$t.rb"; : > "$t.ra"
+  empty=$(git hash-object -t blob --stdin < /dev/null 2>/dev/null)
+  awk '$1 == "S" && $2 == "??" { print $3 }' "$before" > "$t.cand"
+  while IFS= read -r hp; do
+    [ -n "$hp" ] || continue
+    grep -qxF "S _A $hp" "$after" || continue
+    n=$(awk -v h="$hp" '$1 == "S" && $3 == h' "$before" | wc -l | tr -d ' ')
+    [ "$n" = 1 ] || continue
+    n=$(awk -v h="$hp" '$1 == "S" && $3 == h' "$after" | wc -l | tr -d ' ')
+    [ "$n" = 1 ] || continue
+    wb=$(grep "^W $hp " "$before")
+    wa=$(grep "^W $hp " "$after")
+    [ -n "$wb" ] && [ "$wb" = "$wa" ] || continue
+    [ -z "$(awk -v h="$hp" '$1 == "I" && $5 == h' "$before")" ] || continue
+    ia=$(awk -v h="$hp" '$1 == "I" && $5 == h' "$after")
+    [ "$(printf '%s\n' "$ia" | wc -l | tr -d ' ')" = 1 ] || continue
+    case "$ia" in
+      "I 100644 $empty 0 $hp"|"I 100755 $empty 0 $hp") ;;
+      *) continue ;;
+    esac
+    printf 'S ?? %s\n' "$hp" >> "$t.rb"
+    printf 'S _A %s\n%s\n' "$hp" "$ia" >> "$t.ra"
+  done < "$t.cand"
+  grep -vxF -f "$t.rb" "$before" > "$t.b2"
+  grep -vxF -f "$t.ra" "$after" > "$t.a2"
+  cmp -s "$t.b2" "$t.a2"
+  n=$?
+  rm -f "$t.rb" "$t.ra" "$t.cand" "$t.b2" "$t.a2"
+  [ "$n" -eq 0 ] && return 0
+  return 1
 }
 
 main() {
