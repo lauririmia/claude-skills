@@ -1178,6 +1178,188 @@ test_extract_resets_outputs() {
   assert_eq "" "$FEATURE_CMDS_FILE" "extract: stale FEATURE_CMDS_FILE reset on failure"
   assert_eq "" "$FULL_CMD" "extract: stale FULL_CMD reset on failure"
 }
+# ---- Task 8: child wrapper and postconditions ----------------------------------
+# gone <pid>: true once <pid> no longer exists (polls up to 3 s for reaping).
+gone() {
+  local n=0
+  while kill -0 "$1" 2>/dev/null; do
+    [ "$n" -lt 30 ] || return 1
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 0
+}
+test_run_child_exit_codes() {
+  local o e
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/ctmp.XXXXXX")
+  o="$TMP_DIR/o"; e="$TMP_DIR/e"
+  run_child 10 "$o" "$e" bash -c 'echo out-line; echo err-line >&2; exit 0'
+  assert_eq 0 "$CHILD_RC" "run_child: exit 0 captured"
+  assert_eq 0 "$CHILD_TIMED_OUT" "run_child: no timeout"
+  assert_eq out-line "$(cat "$o")" "run_child: stdout to its own file"
+  assert_eq err-line "$(cat "$e")" "run_child: stderr to its own file"
+  run_child 10 "$o" "$e" bash -c 'read -r x; echo "got[$x]"; exit 7'
+  assert_eq 7 "$CHILD_RC" "run_child: non-zero exit captured"
+  assert_eq 'got[]' "$(cat "$o")" "run_child: stdin is /dev/null"
+  case "$-" in *m*) assert_eq off on "run_child: job control restored" ;; *) assert_eq 0 0 "run_child: job control restored" ;; esac
+}
+test_run_child_timeout() {
+  local o e start gc
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/ctmp.XXXXXX")
+  o="$TMP_DIR/o"; e="$TMP_DIR/e"; gc="$TMP_DIR/gc.pid"
+  start=$SECONDS
+  run_child 1 "$o" "$e" bash -c 'sleep 30 & echo $! > "$1"; sleep 30' _ "$gc"
+  assert_eq 1 "$CHILD_TIMED_OUT" "timeout: recorded"
+  assert_true "timeout: returned quickly" "$([ $((SECONDS - start)) -lt 8 ]; echo $?)"
+  assert_true "timeout: grandchild killed" "$(gone "$(cat "$gc")"; echo $?)"
+  # A child ignoring TERM is KILLed after the grace period.
+  start=$SECONDS
+  SDD_LOOP_KILL_GRACE=1 run_child 1 "$o" "$e" bash -c 'trap "" TERM; echo $$ > "$1"; sleep 30' _ "$gc"
+  assert_eq 1 "$CHILD_TIMED_OUT" "TERM-ignoring child: timeout recorded"
+  assert_true "TERM-ignoring child: KILLed after grace" "$([ $((SECONDS - start)) -lt 8 ]; echo $?)"
+  assert_true "TERM-ignoring child: gone" "$(gone "$(cat "$gc")"; echo $?)"
+  # A recorded timeout wins over valid-looking output and a 0 exit.
+  run_child 1 "$o" "$e" bash -c 'echo "SDD-LOOP-VERDICT: PASS"; trap "exit 0" TERM; sleep 30 & wait'
+  assert_eq 1 "$CHILD_TIMED_OUT" "timeout wins: recorded"
+  assert_eq 0 "$CHILD_RC" "timeout wins: child exited 0 on TERM"
+}
+test_run_child_sweep() {
+  local o e gc start
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/ctmp.XXXXXX")
+  o="$TMP_DIR/o"; e="$TMP_DIR/e"; gc="$TMP_DIR/gc.pid"
+  start=$SECONDS
+  run_child 30 "$o" "$e" bash -c 'sleep 30 & echo $! > "$1"; exit 0' _ "$gc"
+  assert_eq 0 "$CHILD_RC" "sweep: child exit 0"
+  assert_eq 0 "$CHILD_TIMED_OUT" "sweep: no timeout"
+  assert_true "sweep: leftover descendant killed" "$(gone "$(cat "$gc")"; echo $?)"
+  SDD_LOOP_KILL_GRACE=1 run_child 30 "$o" "$e" bash -c 'bash -c "trap \"\" TERM; echo \$\$ > \"\$1\"; sleep 30" _ "$1" & sleep 0.5; exit 3' _ "$gc"
+  assert_eq 3 "$CHILD_RC" "sweep: child exit 3"
+  assert_true "sweep: TERM-ignoring descendant KILLed" "$(gone "$(cat "$gc")"; echo $?)"
+  assert_true "sweep: watcher did not delay the return" "$([ $((SECONDS - start)) -lt 10 ]; echo $?)"
+}
+# Known limitation (spec): a runner stopped before its trap runs is KILLed and
+# its test command, in the runner's separate process group, survives.
+test_run_child_runner_limitation() {
+  local d cmds pidf p
+  d=$(mk_repo)
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/ctmp.XXXXXX")
+  pidf="$TMP_DIR/cmd.pid"
+  cmds="$TMP_DIR/cmds"
+  printf 'feature: echo $$ > %s; kill -STOP $PPID; sleep 30\nfull: true\n' "$pidf" > "$cmds"
+  ( cd "$d" && SDD_LOOP_KILL_GRACE=1 TMPDIR="$TEST_ROOT" run_child 2 "$TMP_DIR/o" "$TMP_DIR/e" \
+      bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds"; printf '%s' "$CHILD_TIMED_OUT" > "$TMP_DIR/res" )
+  assert_eq 1 "$(cat "$TMP_DIR/res")" "limitation: stopped runner timed out"
+  p=$(cat "$pidf" 2>/dev/null)
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+    assert_eq 0 0 "limitation: orphaned test command survives (documented)"
+    kill -KILL "$p" 2>/dev/null
+  else
+    assert_eq alive gone "limitation: orphaned test command survives (documented)"
+  fi
+}
+test_run_tests_gate_timeout() {
+  local d saved="$SDD_LOOP_SCRIPT_DIR" start
+  d="$TEST_ROOT/slow-runner"; mkdir -p "$d"
+  printf '#!/usr/bin/env bash\necho "VERDICT: PASS"\nsleep 30\n' > "$d/run-tests.sh"
+  SDD_LOOP_SCRIPT_DIR="$d"
+  TMP_DIR=$(mktemp -d "$TEST_ROOT/gtmp.XXXXXX")
+  FEATURE_CMDS_FILE="$TEST_ROOT/fc.txt"; printf 'ft\n' > "$FEATURE_CMDS_FILE"
+  FULL_CMD='fullcmd'
+  start=$SECONDS
+  TEST_TIMEOUT_MIN=1 SDD_LOOP_TIME_UNIT=1 run_tests_gate slow
+  assert_eq ERROR "$T_VERDICT" "gate timeout: ERROR"
+  assert_eq 1 "$T_TIMED_OUT" "gate timeout: T_TIMED_OUT"
+  assert_true "gate timeout: honors --test-timeout" "$([ $((SECONDS - start)) -lt 8 ]; echo $?)"
+  SDD_LOOP_SCRIPT_DIR="$saved"
+}
+
+# pc_env: the run state check_postconditions needs, built in the current repo.
+pc_env() {
+  check_repo_state >/dev/null 2>&1 || return 1
+  PLAN_ABS="$REPO_ROOT/docs/plan.md"; PLAN_REL=docs/plan.md
+  setup_tmp || return 1
+  extract_test_commands "$PLAN_ABS" || return 1
+  ACCEPTED_FEATURE_FILE="$TMP_DIR/accepted"
+  cp "$FEATURE_CMDS_FILE" "$ACCEPTED_FEATURE_FILE"
+  set_report_path "$PLAN_ABS"
+  ensure_report_ignored || return 1
+  report_write "# report" || return 1
+  PRE_CHILD_MANIFEST="$TMP_DIR/pre.manifest"
+  write_manifest "$PRE_CHILD_MANIFEST"
+}
+# pc_case <kind> <setup> <change>: sets PC_RC, PC_PHASE and PC_ACCEPTED.
+pc_case() {
+  local d
+  d=$(mk_loop_repo)
+  ( cd "$d" && eval "$2" ) >/dev/null 2>&1
+  (
+    cd "$d" || exit 1
+    pc_env || { printf 'setup-failed -' > "$TEST_ROOT/pcres"; exit 1; }
+    eval "$3" >/dev/null 2>&1
+    check_postconditions "$1" 2>/dev/null
+    printf '%s %s' "$?" "${POST_PHASE:--}" > "$TEST_ROOT/pcres"
+    cat "$ACCEPTED_FEATURE_FILE" > "$TEST_ROOT/pcacc"
+  )
+  PC_RC=$(cut -d' ' -f1 "$TEST_ROOT/pcres")
+  PC_PHASE=$(cut -d' ' -f2 "$TEST_ROOT/pcres")
+  PC_ACCEPTED=$(cat "$TEST_ROOT/pcacc" 2>/dev/null)
+}
+TWO_FEATURES='printf "# Plan\n\n## Test Commands\n\n- **Feature tests:** \`true\`, \`echo a\`\n- **Full suite:** \`true\`\n" > docs/plan.md; git commit -q -am two'
+test_postconditions() {
+  local k
+  for k in verify revise runner; do
+    pc_case "$k" "" ":"
+    assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition $k: unchanged repo passes"
+  done
+  pc_case revise "" "git checkout -q -b other"
+  assert_eq 2 "$PC_RC" "postcondition: branch switched -> 2"
+  pc_case runner "" "git checkout -q --detach"
+  assert_eq 2 "$PC_RC" "postcondition: detached HEAD -> 2"
+  pc_case revise "" "echo x >> docs/plan.md; git commit -q -am more"
+  assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: new commit on the branch allowed"
+  pc_case revise "" 'git update-ref refs/heads/main "$(git commit-tree -p main -m moved "main^{tree}")"'
+  assert_eq 2 "$PC_RC" "postcondition: base branch moved -> 2"
+  pc_case revise "" 'git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/feature/x'
+  assert_eq 2 "$PC_RC" "postcondition: origin/HEAD now names another base -> 2"
+  pc_case revise "" "sed 's/^- \*\*Full suite:\*\* .*/- **Full suite:** \`true 2\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Full suite changed -> 2 commands"
+  pc_case revise "" "sed 's/^- \*\*Full suite:\*\* .*/- **Full suite:**/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: invalid test commands -> 2 commands"
+  pc_case revise "$TWO_FEATURES" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`true\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature command removed after revise -> 2"
+  pc_case revise "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`false\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature command replaced after revise -> 2"
+  pc_case revise "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`true\`, \`echo new\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: Feature command added after revise allowed"
+  assert_eq "true
+echo new" "$PC_ACCEPTED" "postcondition: added Feature command becomes the accepted set"
+  pc_case verify "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`true\`, \`echo new\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature changed after verify -> 2"
+  pc_case runner "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`true\`, \`echo new\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature changed after runner -> 2"
+  pc_case verify "" "echo x > new.txt"
+  assert_eq "2 verify" "$PC_RC $PC_PHASE" "postcondition: manifest changed by verify -> 2"
+  pc_case verify "echo n > u.txt" "git add -N u.txt"
+  assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: verify's git add -N allowed"
+  pc_case revise "" "echo x > new.txt"
+  assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: revise may change the manifest"
+  pc_case runner "" 'cp plan-VERIFY.md r.tmp && mv r.tmp plan-VERIFY.md'
+  assert_eq "2 report" "$PC_RC $PC_PHASE" "postcondition: report replaced -> 2"
+  pc_case runner "" ': > .git/info/exclude'
+  assert_eq "2 report" "$PC_RC $PC_PHASE" "postcondition: report no longer ignored -> 2"
+  pc_case revise "" "rm docs/plan.md"
+  assert_eq 2 "$PC_RC" "postcondition: plan deleted -> 2"
+  pc_case bogus "" ":"
+  assert_eq 2 "$PC_RC" "postcondition: unknown kind -> 2"
+}
+
+test_run_child_exit_codes
+test_run_child_timeout
+test_run_child_sweep
+test_run_child_runner_limitation
+test_run_tests_gate_timeout
+test_postconditions
+
 test_manifest_basic
 test_manifest_filenames
 test_manifest_bad_types

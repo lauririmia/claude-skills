@@ -684,14 +684,15 @@ extract_manual_checks() {
 }
 
 # write_commands_file <out>: the runner's commands file (feature:/full: lines) from
-# FEATURE_CMDS_FILE and FULL_CMD.
+# the accepted Feature set (ACCEPTED_FEATURE_FILE, else FEATURE_CMDS_FILE) and
+# FULL_CMD.
 write_commands_file() {
-  local out="${1:-}" line
+  local out="${1:-}" line src="${ACCEPTED_FEATURE_FILE:-$FEATURE_CMDS_FILE}"
   [ -n "$out" ] || { _vrl_err "write_commands_file: no output path"; return 2; }
   {
     while IFS= read -r line || [ -n "$line" ]; do
       printf 'feature: %s\n' "$line"
-    done < "$FEATURE_CMDS_FILE"
+    done < "$src"
     printf 'full: %s\n' "$FULL_CMD"
   } > "$out" 2>/dev/null || { _vrl_err "cannot write the commands file '$out'"; return 2; }
   return 0
@@ -699,10 +700,13 @@ write_commands_file() {
 
 # run_tests_gate <label>: runs the plan's tests through run-tests.sh. Sets
 # T_VERDICT (PASS|FAIL|ERROR), T_RUNDIR (the runner's run dir, may be empty),
-# T_OUT_FILE and T_ERR_FILE. Only exit 0/1/3 with exactly one unprefixed
-# "VERDICT: PASS|FAIL|ERROR" line that agrees with the exit code is trusted.
+# T_OUT_FILE, T_ERR_FILE and T_TIMED_OUT (0|1). The runner goes through run_child
+# under --test-timeout (TEST_TIMEOUT_MIN minutes of SDD_LOOP_TIME_UNIT seconds,
+# default 60; the unit is a test-only override); a timeout is ERROR. Only exit
+# 0/1/3 with exactly one unprefixed "VERDICT: PASS|FAIL|ERROR" line that agrees
+# with the exit code is trusted.
 run_tests_gate() {
-  local label dir cmds rc nverd verdict
+  local label dir cmds rc nverd verdict tmo
   label=$(printf '%s' "${1:-run}" | tr -c 'A-Za-z0-9._-' '_')
   dir="${TMP_DIR:-${TMPDIR:-/tmp}}"
   T_VERDICT=ERROR
@@ -710,10 +714,15 @@ run_tests_gate() {
   cmds="$dir/tests-$label.cmds"
   T_OUT_FILE="$dir/tests-$label.out"
   T_ERR_FILE="$dir/tests-$label.err"
+  T_TIMED_OUT=0
   write_commands_file "$cmds" || return 0
-  bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds" > "$T_OUT_FILE" 2> "$T_ERR_FILE" </dev/null
-  rc=$?
+  tmo=$((10#${TEST_TIMEOUT_MIN:-$SDD_LOOP_DEFAULT_TEST_TIMEOUT} * ${SDD_LOOP_TIME_UNIT:-60}))
+  run_child "$tmo" "$T_OUT_FILE" "$T_ERR_FILE" bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds"
+  rc=$CHILD_RC
+  T_TIMED_OUT=$CHILD_TIMED_OUT
   T_RUNDIR=$(sed -n 's/^RUN: //p' "$T_OUT_FILE" | head -n 1)
+  # A recorded timeout wins over any output.
+  [ "$T_TIMED_OUT" = 0 ] || return 0
   case "$rc" in 0|1|3) ;; *) return 0 ;; esac
   nverd=$(grep -c '^VERDICT:' "$T_OUT_FILE")
   [ "$nverd" = 1 ] || return 0
@@ -890,6 +899,194 @@ manifest_verify_transition() {
   rm -f "$t.rb" "$t.ra" "$t.cand" "$t.b2" "$t.a2"
   [ "$n" -eq 0 ] && return 0
   return 1
+}
+
+# ---- Child wrapper ---------------------------------------------------------------
+
+# _vrl_sweep_group <pgid> <polls>: TERM to whatever is left of the process group,
+# up to <polls> x 0.1 s for it to go, then KILL.
+_vrl_sweep_group() {
+  local pg="$1" polls="$2" n=0
+  kill -0 -- "-$pg" 2>/dev/null || return 0
+  kill -TERM -- "-$pg" 2>/dev/null
+  while kill -0 -- "-$pg" 2>/dev/null; do
+    if [ "$n" -ge "$polls" ]; then
+      kill -KILL -- "-$pg" 2>/dev/null
+      break
+    fi
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 0
+}
+
+# run_child <timeout_seconds> <stdout_file> <stderr_file> <cmd> [args...]: the one
+# wrapper for every external child (claude calls and the runner). The child runs
+# with stdin /dev/null in its own process group (set -m) next to a watcher, also
+# in its own group. On timeout the watcher records it, sends TERM to the child,
+# waits up to SDD_LOOP_KILL_GRACE seconds (default 10; a test override) and then
+# KILLs the child's group. After the child ends by any path, the rest of its group
+# gets TERM, then KILL after the same grace; only then is the watcher killed and
+# reaped. Sets CHILD_RC (the child's exit status) and CHILD_TIMED_OUT (0|1; a
+# recorded timeout wins over any output or exit status). CHILD_PID and
+# CHILD_WATCHER_PID are set while the child runs. Returns 0, or 2 on bad arguments.
+run_child() {
+  local tmo="${1:-}" out="${2:-}" err="${3:-}" grace polls flag pid wpid rc had_m=""
+  CHILD_RC=""
+  CHILD_TIMED_OUT=0
+  CHILD_PID=""
+  CHILD_WATCHER_PID=""
+  [ "$#" -ge 4 ] || { _vrl_err "run_child: usage: <timeout> <out> <err> <cmd> [args...]"; return 2; }
+  shift 3
+  case "$tmo" in ''|*[!0-9]*) _vrl_err "run_child: bad timeout '$tmo'"; return 2 ;; esac
+  grace="${SDD_LOOP_KILL_GRACE:-10}"
+  case "$grace" in ''|*[!0-9]*) _vrl_err "run_child: bad kill grace '$grace'"; return 2 ;; esac
+  tmo=$((10#$tmo))
+  polls=$((10#$grace * 10))
+  flag=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/sdd-loop-timeout.XXXXXX") \
+    || { _vrl_err "run_child: cannot create a temp file"; return 2; }
+  rm -f "$flag"
+  case "$-" in *m*) had_m=1 ;; esac
+  set -m
+  "$@" < /dev/null > "$out" 2> "$err" &
+  pid=$!
+  (
+    trap - EXIT INT TERM
+    sleep "$tmo"
+    : > "$flag"
+    kill -TERM "$pid" 2>/dev/null
+    n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "$polls" ]; do
+      sleep 0.1
+      n=$((n + 1))
+    done
+    kill -KILL -- "-$pid" 2>/dev/null
+  ) < /dev/null > /dev/null 2>&1 &
+  wpid=$!
+  [ -n "$had_m" ] || set +m
+  CHILD_PID=$pid
+  CHILD_WATCHER_PID=$wpid
+  # `wait` also returns when the child stops or a trapped signal arrives: keep
+  # waiting until the child is really gone (the watcher ends a stopped child).
+  while :; do
+    wait "$pid" 2>/dev/null
+    rc=$?
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  _vrl_sweep_group "$pid" "$polls"
+  kill -TERM -- "-$wpid" 2>/dev/null
+  wait "$wpid" 2>/dev/null
+  CHILD_RC=$rc
+  [ ! -e "$flag" ] || CHILD_TIMED_OUT=1
+  rm -f "$flag"
+  CHILD_PID=""
+  CHILD_WATCHER_PID=""
+  return 0
+}
+
+# ---- Postconditions ----------------------------------------------------------------
+
+# _vrl_pc_fail <phase> <reason>: sets POST_PHASE/POST_REASON, prints the reason, 2.
+_vrl_pc_fail() {
+  POST_PHASE="$1"
+  POST_REASON="$2"
+  _vrl_err "$2"
+  return 2
+}
+
+# check_postconditions <verify|revise|runner>: spec "Child calls and
+# postconditions" items 1-4, run after every child and before any decision. Uses
+# REPO_ROOT, BRANCH, BASE_NAME, BASE_COMMIT, PLAN_ABS, FULL_CMD (as read at start),
+# ACCEPTED_FEATURE_FILE (updated after an accepted revise), PRE_CHILD_MANIFEST
+# (recorded just before a verify), TMP_DIR and the report globals. Returns 0, or
+# 2 with POST_PHASE (verify|revise|tests|commands|fingerprint|report) and
+# POST_REASON set and the reason on stderr. Run it from the repo root.
+check_postconditions() {
+  local kind="${1:-}" phase cur base msg save_f save_full nf nfull post missing
+  POST_PHASE=""
+  POST_REASON=""
+  case "$kind" in
+    verify) phase=verify ;;
+    revise) phase=revise ;;
+    runner) phase=tests ;;
+    *) _vrl_pc_fail "${SDD_LOOP_PHASE:-preflight}" "check_postconditions: unknown child kind '$kind'"; return 2 ;;
+  esac
+  # 1. Repository, branch, HEAD, pinned base, submodules, conflicts, plan.
+  cur=$(git rev-parse --show-toplevel 2>/dev/null)
+  [ "$cur" = "$REPO_ROOT" ] \
+    || { _vrl_pc_fail "$phase" "repository root changed (was '$REPO_ROOT', now '$cur')"; return 2; }
+  cur=$(git symbolic-ref -q --short HEAD 2>/dev/null) \
+    || { _vrl_pc_fail "$phase" "HEAD became detached (was on '$BRANCH')"; return 2; }
+  [ "$cur" = "$BRANCH" ] \
+    || { _vrl_pc_fail "$phase" "branch switched from '$BRANCH' to '$cur'"; return 2; }
+  git rev-parse --verify -q 'HEAD^{commit}' >/dev/null 2>&1 \
+    || { _vrl_pc_fail "$phase" "HEAD is no longer valid"; return 2; }
+  base=$(resolve_review_base 2>/dev/null) \
+    || { _vrl_pc_fail "$phase" "the review base no longer resolves"; return 2; }
+  [ "$base" = "$BASE_NAME $BASE_COMMIT" ] \
+    || { _vrl_pc_fail "$phase" "the review base changed (pinned '$BASE_NAME $BASE_COMMIT', now '$base')"; return 2; }
+  msg=$(check_submodules_clean 2>&1) \
+    || { _vrl_pc_fail "$phase" "${msg#error: }"; return 2; }
+  [ -z "$(git ls-files -u 2>/dev/null)" ] \
+    || { _vrl_pc_fail "$phase" "the index has unresolved merge conflicts"; return 2; }
+  [ -f "$PLAN_ABS" ] && [ -r "$PLAN_ABS" ] \
+    || { _vrl_pc_fail "$phase" "plan '$PLAN_REL' is no longer a readable regular file"; return 2; }
+  # 2. Test commands: Full suite byte-identical; Feature set superset (revise) or equal.
+  save_f="$FEATURE_CMDS_FILE"
+  save_full="$FULL_CMD"
+  if ! extract_test_commands "$PLAN_ABS"; then
+    FEATURE_CMDS_FILE="$save_f"; FULL_CMD="$save_full"
+    _vrl_pc_fail commands "the plan's test commands are no longer valid"; return 2
+  fi
+  nf="$FEATURE_CMDS_FILE"
+  nfull="$FULL_CMD"
+  FEATURE_CMDS_FILE="$save_f"
+  FULL_CMD="$save_full"
+  if [ "$nfull" != "$FULL_CMD" ]; then
+    rm -f "$nf"
+    _vrl_pc_fail commands "the Full suite command changed"; return 2
+  fi
+  if [ "$kind" = revise ]; then
+    missing=$(grep -vxF -f "$nf" "$ACCEPTED_FEATURE_FILE" 2>/dev/null)
+    if [ -n "$missing" ]; then
+      rm -f "$nf"
+      _vrl_pc_fail commands "revise removed or replaced an accepted Feature command"; return 2
+    fi
+  elif [ "$(LC_ALL=C sort -u "$nf")" != "$(LC_ALL=C sort -u "$ACCEPTED_FEATURE_FILE" 2>/dev/null)" ]; then
+    rm -f "$nf"
+    _vrl_pc_fail commands "the Feature test commands changed during $kind"; return 2
+  fi
+  # 3. After verify: the manifest is unchanged except for git add -N registrations.
+  if [ "$kind" = verify ]; then
+    if [ -z "${PRE_CHILD_MANIFEST:-}" ] || [ ! -f "$PRE_CHILD_MANIFEST" ]; then
+      rm -f "$nf"
+      _vrl_pc_fail verify "no manifest was recorded before verify"; return 2
+    fi
+    post="${TMP_DIR:-${TMPDIR:-/tmp}}/post-verify.manifest"
+    if ! write_manifest "$post"; then
+      rm -f "$nf"
+      _vrl_pc_fail fingerprint "cannot fingerprint the repository after verify"; return 2
+    fi
+    if ! manifest_verify_transition "$PRE_CHILD_MANIFEST" "$post"; then
+      rm -f "$nf" "$post"
+      _vrl_pc_fail verify "verify modified the implementation"; return 2
+    fi
+    rm -f "$post"
+  fi
+  # 4. The report is still safe, the same file, and ignored.
+  if ! report_path_check; then
+    rm -f "$nf"
+    _vrl_pc_fail report "report destination unsafe"; return 2
+  fi
+  if [ "$kind" = revise ]; then
+    if ! cp "$nf" "$ACCEPTED_FEATURE_FILE" 2>/dev/null; then
+      rm -f "$nf"
+      _vrl_pc_fail commands "cannot record the accepted Feature commands"; return 2
+    fi
+  fi
+  rm -f "$nf"
+  return 0
 }
 
 main() {
