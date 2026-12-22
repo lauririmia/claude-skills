@@ -80,6 +80,9 @@ while IFS= read -r line || [ -n "$line" ]; do
     *[![:space:]]*) ;;
     *) fail_pre "commands file line $lineno: empty command" ;;
   esac
+  case "$cmd" in
+    '#'*) fail_pre "commands file line $lineno: comment-only command" ;;
+  esac
   if [ "$kind" = "full" ]; then
     full_count=$((full_count + 1))
     FULL_CMD="$cmd"

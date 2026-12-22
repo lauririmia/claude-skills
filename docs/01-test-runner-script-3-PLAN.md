@@ -19,7 +19,7 @@
 
 - Runner path: `plugins/spec-driven-development/scripts/run-tests.sh`; invocation `bash run-tests.sh <commands-file>`.
 - Bash 3.2-compatible syntax: no `mapfile`/`readarray`, no associative arrays, no `${v,,}`, no `|&`, no `coproc`. Linux and macOS.
-- Commands file lines: `feature: <cmd>`, `extra: <cmd>`, `full: <cmd>`; blank lines and `#` lines ignored; exactly one `full:`.
+- Commands file lines: `feature: <cmd>`, `extra: <cmd>`, `full: <cmd>`; blank lines and `#` lines ignored; exactly one `full:`. A command whose first non-whitespace character is `#` (comment-only, e.g. `full: # TODO`) is rejected as a pre-execution ERROR, like an empty command, so a placeholder can never yield PASS.
 - Each command: `bash -o pipefail -c "<cmd>"`, cwd = `git rev-parse --show-toplevel`, stdin `/dev/null`, stdout+stderr to `<run dir>/<id>.out`, own process group (`set -m`).
 - Ids: `A1`, `A2`, … in Phase A order; `B1` for `full:`.
 - Run dir: `mktemp -d "<abs TMPDIR>/sdd-tests.XXXXXX"`, mode 700, contains `commands`, `<id>.out`, `results` (`<id> <exit> <cmd>` per finished command), `runner.err`, `pid`.
@@ -60,6 +60,7 @@
   - `relative commands-file path from a nested dir` (`mkdir -p sub/dir`, file `sub/dir/cmds`, run from `sub/dir` with `cmds`) → not `R_RC=3` (Task 2 makes it PASS; here assert `R_RC != 3`).
   - `TMPDIR with a newline` and `TMPDIR longer than 512 bytes` → `R_RC=3`.
   - `unwritable TMPDIR` (`chmod 500`) → `R_RC=3`.
+  - `comment-only command` (`full: # TODO`, and `feature:   # x` before a valid `full:`) → each `R_RC=3`, `VERDICT: ERROR`, nothing executed.
   - `relative TMPDIR from a nested dir` (run from `sub` with `TMPDIR=tmp`, `sub/tmp` exists, `full: mktemp`) → `R_RC=0` (child commands get the exported absolute `TMPDIR`).
   - `final full: line without trailing newline`, `CRLF line endings`, `extra spaces after prefix`, `# comment and blank lines` → not `R_RC=3`.
   - every `ERROR:` line ≤ 200 bytes.

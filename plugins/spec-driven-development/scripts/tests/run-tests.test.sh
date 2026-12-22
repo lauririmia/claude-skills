@@ -81,11 +81,24 @@ full: true
   check_malformed "empty command" 'feature:
 full: true
 '
+  check_malformed "comment-only command" 'feature:   # x
+full: true
+'
   check_malformed "line without colon" 'just some words
 full: true
 '
   check_malformed "malformed last line" 'full: true
 bogus: x'
+}
+
+test_comment_only_full_command() {
+  local repo
+  repo=$(mk_repo)
+  printf 'full: # TODO\n' > "$repo/cmds"
+  run_runner "$repo" "$repo/cmds"
+  check_run_output "comment-only full: command"
+  assert_eq 3 "$R_RC" "comment-only full: command: exit code"
+  assert_eq "VERDICT: ERROR" "$(printf '%s\n' "$R_OUT" | tail -n 1)" "comment-only full: command: verdict"
 }
 
 test_outside_git_repo() {
@@ -779,6 +792,7 @@ test_error_lines_bounded() {
 test_missing_commands_file
 test_no_argument
 test_malformed_files
+test_comment_only_full_command
 test_outside_git_repo
 test_tmpdir_with_newline
 test_tmpdir_too_long
