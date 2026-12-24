@@ -25,6 +25,7 @@ n=$(cat "$d/count" 2>/dev/null || echo 0)
 n=$((n + 1))
 printf '%s' "$n" > "$d/count"
 [ -n "${SDD_LOOP_FAKE_LOG:-}" ] && printf '%s\n' "$*" >> "$SDD_LOOP_FAKE_LOG"
+printf 'bg=%s cron=%s\n' "${CLAUDE_CODE_DISABLE_BACKGROUND_TASKS:-}" "${CLAUDE_CODE_DISABLE_CRON:-}" >> "$d/env.log"
 [ -f "$d/claude.$n.hook" ] && bash "$d/claude.$n.hook"
 [ -f "$d/claude.$n.out" ] && cat "$d/claude.$n.out"
 rc=0
@@ -1907,17 +1908,18 @@ test_repetition() {
   mkdir -p "$TMP_DIR"
   printf '1 P1 b t1\n2 P3 z nit\n3 DOD a t2\n4 P1 b dup\n' > "$f"
   s=$(blocking_key_set "$f")
-  assert_eq "DOD a
-P1 b" "$s" "key set: blocking only, sorted, unique"
+  assert_eq "DOD a t2
+P1 b dup
+P1 b t1" "$s" "key set: blocking only, sorted, with title words"
   printf '%s\n' "$s" > "$TMP_DIR/keyset.1"
   printf 'P1 b\nP2 c\n' > "$TMP_DIR/keyset.2"
   printf 'P0 q\n' > "$TMP_DIR/keyset.3"
-  printf 'P2 c\nP1 b\n' > "$TEST_ROOT/cur.set"
+  printf 'P2 c\nP1 z\n' > "$TEST_ROOT/cur.set"
   r=$(repeat_of "$TEST_ROOT/cur.set" 4)
   assert_eq "none" "$r" "repeat_of: no match"
   printf 'P0 q\n' > "$TEST_ROOT/cur.set"
   assert_eq "3" "$(repeat_of "$TEST_ROOT/cur.set" 4)" "repeat_of: k-1 is a repeat"
-  printf 'DOD a\nP1 b\n' > "$TEST_ROOT/cur.set"
+  printf 'DOD a t2\nP1 b dup\nP1 b t1\n' > "$TEST_ROOT/cur.set"
   assert_eq "1" "$(repeat_of "$TEST_ROOT/cur.set" 4)" "repeat_of: j<k-1 is oscillation"
   assert_eq "none" "$(repeat_of "$TEST_ROOT/cur.set" 1)" "repeat_of: first iteration"
   assert_eq "1" "$(repeat_of "$TEST_ROOT/cur.set" 2)" "repeat_of: k=2 compares with 1"
@@ -1937,6 +1939,38 @@ P1 b" "$s" "key set: blocking only, sorted, unique"
   assert_eq "1" "$(repeat_of "$TEST_ROOT/cur.set" 2)" "repeat_of: keys differing only in hex case repeat"
   printf '1 P1 src/abc.ts t\n' > "$fu"
   assert_eq "P1 src/abc.ts" "$(blocking_key_set "$fu")" "key set: non-escape lowercase letters untouched"
+}
+
+# Repetition needs the same finding, not only the same severity and file (the
+# titles below are real verify output).
+test_repetition_titles() {
+  local a="$TEST_ROOT/rt.a" y=.github/workflows/build-image.yaml
+  TMP_DIR="$TEST_ROOT/rt.tmp"
+  rm -rf "$TMP_DIR"
+  mkdir -p "$TMP_DIR"
+  printf '1 P1 %s OBSIDIAN_SYNC_IMAGE can be overridden by an Infisical secret before image verification\n2 P2 %s Commas in VAULT_DIR parent path break docker run --mount parsing\n' "$y" "$y" > "$a"
+  blocking_key_set "$a" > "$TMP_DIR/keyset.1"
+  printf '1 P1 %s Verify compares container image to config digest, fails on containerd image store\n2 P2 %s Prepare accepts PUID=0 so the service can run as root\n' "$y" "$y" > "$a"
+  blocking_key_set "$a" > "$TMP_DIR/keyset.2"
+  assert_eq "none" "$(repeat_of "$TMP_DIR/keyset.2" 2)" "repeat_of: other findings in the same file are not a repeat"
+  printf '1 P2 %s PUID 0 is accepted so the service can run as root\n2 P1 %s Verify compares container image ID to build config digest and fails on containerd image store\n' "$y" "$y" > "$a"
+  blocking_key_set "$a" > "$TMP_DIR/keyset.3"
+  assert_eq "2" "$(repeat_of "$TMP_DIR/keyset.3" 3)" "repeat_of: reworded findings repeat"
+  printf '1 P2 %s PUID 0 is accepted so the service can run as root\n2 P1 %s Start step rereads mutable config.env\n' "$y" "$y" > "$a"
+  blocking_key_set "$a" > "$TMP_DIR/keyset.4"
+  assert_eq "none" "$(repeat_of "$TMP_DIR/keyset.4" 4)" "repeat_of: a partly new set is not a repeat"
+}
+
+# The claude calls must stay single-turn: nothing in the background, nothing scheduled.
+test_claude_calls_single_turn() {
+  local d="$TEST_ROOT/single"
+  assert_eq "2" "$(grep -c '"${_VRL_CLAUDE\[@\]}"' "$SCRIPT")" "both claude calls go through _VRL_CLAUDE"
+  mkdir -p "$d"
+  make_fake_bin "$d/bin"
+  ( PATH="$d/bin:$PATH" SDD_LOOP_FAKE_DIR="$d" SDD_LOOP_FAKE_LOG="$d/argv.log" "${_VRL_CLAUDE[@]}" -p x )
+  assert_eq "bg=1 cron=1
+--disallowedTools ScheduleWakeup,CronCreate,Monitor -p x" "$(cat "$d/env.log" "$d/argv.log" 2>/dev/null)" \
+    "claude runs without background tasks or self-scheduling"
 }
 
 # vr <text>: validate_revise_response against $TEST_ROOT/vr.blocking.
@@ -2011,6 +2045,8 @@ test_validate_verify_reject
 test_key_decode
 test_decide_blocking
 test_repetition
+test_repetition_titles
+test_claude_calls_single_turn
 test_validate_revise
 
 
@@ -2081,9 +2117,9 @@ test_e2e_pass_first_iteration() {
   e2e_has "e2e pass: manual checks listed" "look at the output"
   assert_true "e2e pass: CLAUDECODE unset for claude" "$([ -e "$E_FAKE/no-claudecode" ]; echo $?)"
   pd=$(cd "$TESTS_DIR/../.." && pwd -P)
-  sid=$(printf '%s\n' "$E_LOG" | sed -n 1p | sed 's/^-p --session-id \([^ ]*\) .*/\1/')
+  sid=$(printf '%s\n' "$E_LOG" | sed -n 1p | sed 's/^--disallowedTools ScheduleWakeup,CronCreate,Monitor -p --session-id \([^ ]*\) .*/\1/')
   assert_true "e2e pass: session id is a uuid" "$(_vrl_uuid_ok "$sid"; echo $?)"
-  assert_eq "-p --session-id $sid --plugin-dir $pd --permission-mode bypassPermissions --output-format text /sdd:verify $E_PLAN --loop" \
+  assert_eq "--disallowedTools ScheduleWakeup,CronCreate,Monitor -p --session-id $sid --plugin-dir $pd --permission-mode bypassPermissions --output-format text /sdd:verify $E_PLAN --loop" \
     "$(printf '%s\n' "$E_LOG" | sed -n 1p)" "e2e pass: exact verify command line"
   e2e_has "e2e pass: session id in report" "$sid"
   assert_true "e2e pass: lock released" "$([ ! -e "$E_REPO/.git/sdd-verify-revise-loop.lock" ]; echo $?)"
@@ -2105,8 +2141,8 @@ test_e2e_revise_then_pass() {
   e2e_has "e2e revise->pass: changed path" "fix.txt"
   e2e_has "e2e revise->pass: P3 listed" "a nit"
   pd=$(cd "$TESTS_DIR/../.." && pwd -P)
-  sid=$(printf '%s\n' "$E_LOG" | sed -n 1p | sed 's/^-p --session-id \([^ ]*\) .*/\1/')
-  assert_eq "-p --resume $sid --plugin-dir $pd --permission-mode bypassPermissions --output-format text /sdd:revise --loop" \
+  sid=$(printf '%s\n' "$E_LOG" | sed -n 1p | sed 's/^--disallowedTools ScheduleWakeup,CronCreate,Monitor -p --session-id \([^ ]*\) .*/\1/')
+  assert_eq "--disallowedTools ScheduleWakeup,CronCreate,Monitor -p --resume $sid --plugin-dir $pd --permission-mode bypassPermissions --output-format text /sdd:revise --loop" \
     "$(printf '%s\n' "$E_LOG" | sed -n 2p)" "e2e revise->pass: exact revise command line, same uuid"
   assert_false "e2e revise->pass: second verify has a new session id" \
     "$(printf '%s\n' "$E_LOG" | sed -n 3p | grep -qF -- "$sid"; echo $?)"
@@ -2131,7 +2167,7 @@ test_e2e_repetition() {
   e2e_run
   assert_eq 1 "$E_RC" "e2e repeat: exit 1"
   assert_eq 3 "$E_CALLS" "e2e repeat: stops before the second revise"
-  e2e_stop "e2e repeat" "suspected repetition (same blocking keys as iteration 1)"
+  e2e_stop "e2e repeat" "suspected repetition (same blocking findings as iteration 1)"
   # oscillation: {a} {b} {a}
   e2e_setup
   fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
@@ -2144,7 +2180,7 @@ test_e2e_repetition() {
   e2e_run
   assert_eq 1 "$E_RC" "e2e oscillation: exit 1"
   assert_eq 5 "$E_CALLS" "e2e oscillation: five calls"
-  e2e_stop "e2e oscillation" "suspected repetition (same blocking keys as iteration 1)"
+  e2e_stop "e2e oscillation" "suspected repetition (same blocking findings as iteration 1)"
 }
 
 test_e2e_no_confirmed_defects() {
@@ -2206,7 +2242,7 @@ test_e2e_tests_fail_after_revise() {
   e2e_run
   assert_eq 1 "$E_RC" "e2e tests keep failing: exit 1"
   assert_eq 5 "$E_CALLS" "e2e tests keep failing: stops at the second verify after the attempt"
-  e2e_stop "e2e tests keep failing" "suspected repetition (same blocking keys as iteration 2)"
+  e2e_stop "e2e tests keep failing" "suspected repetition (same blocking findings as iteration 2)"
   # revise says the failure is not real: developer decision
   e2e_setup
   addtest="sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`test -f ok.flag\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
