@@ -1901,18 +1901,23 @@ decide_blocking() {
   return 0
 }
 
-# blocking_key_set <issues_file>: print the sorted unique "TYPE KEY" lines of
-# the blocking issues.
+# blocking_key_set <issues_file>: print one sorted unique "TYPE KEY word..." line
+# per blocking issue; the words are those of its title, so that two different
+# findings in the same file stay different.
 blocking_key_set() {
-  local n type key
-  while read -r n type key _; do
+  local n type key title
+  while read -r n type key title; do
     case "$type" in
-      PLAN|DOD|P0|P1|P2) printf '%s %s\n' "$type" "$key" ;;
+      PLAN|DOD|P0|P1|P2) printf '%s %s\t%s\n' "$type" "$key" "$title" ;;
     esac
-  done < "$1" | LC_ALL=C awk '
+  done < "$1" | LC_ALL=C awk -F '\t' '
+    BEGIN {
+      split("an and are as at be by can for from in into is it its not of on or so that the then to when which with", s, " ")
+      for (i in s) stop[s[i]] = 1
+    }
     # Canonicalize: upper-case the hex digits of each valid %xx escape.
     {
-      n = split($0, parts, "%")
+      n = split($1, parts, "%")
       out = parts[1]
       for (i = 2; i <= n; i++) {
         p = parts[i]
@@ -1920,8 +1925,41 @@ blocking_key_set() {
         if (h ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) p = toupper(h) substr(p, 3)
         out = out "%" p
       }
+      m = split(tolower($2), w, /[^a-z0-9]+/)
+      split("", seen)
+      for (i = 1; i <= m; i++)
+        if (length(w[i]) > 1 && !(w[i] in stop) && !(w[i] in seen)) {
+          seen[w[i]] = 1
+          out = out " " w[i]
+        }
       print out
     }' | LC_ALL=C sort -u
+}
+
+# _vrl_same_findings <set_a> <set_b>: 0 when every line of each set has a line in
+# the other with the same TYPE KEY and at least half of their title words in common
+# (verify rewords a finding from one run to the next).
+_vrl_same_findings() {
+  LC_ALL=C awk '
+    function similar(a, b,   x, y, na, nb, i, j, common) {
+      na = split(a, x, " "); nb = split(b, y, " ")
+      if (x[1] != y[1] || x[2] != y[2]) return 0
+      for (i = 3; i <= na; i++)
+        for (j = 3; j <= nb; j++)
+          if (x[i] == y[j]) common++
+      if (na == 2 && nb == 2) return 1
+      return 2 * common >= (na - 2) + (nb - 2) - common
+    }
+    FNR == NR { A[++ca] = $0; next }
+    { B[++cb] = $0 }
+    END {
+      for (i = 1; i <= ca; i++) {
+        hit = 0
+        for (j = 1; j <= cb; j++) if (similar(A[i], B[j])) { hit = 1; matched[j] = 1 }
+        if (!hit) exit 1
+      }
+      for (j = 1; j <= cb; j++) if (!(j in matched)) exit 1
+    }' "$1" "$2"
 }
 
 # repeat_of <set_file> <k>: compare <set_file> (iteration k's key set) with
@@ -1932,7 +1970,7 @@ repeat_of() {
   j=$((k - 1))
   if [ -s "$set" ]; then
     while [ "$j" -ge 1 ]; do
-      if [ -f "$TMP_DIR/keyset.$j" ] && cmp -s "$set" "$TMP_DIR/keyset.$j"; then
+      if [ -f "$TMP_DIR/keyset.$j" ] && _vrl_same_findings "$set" "$TMP_DIR/keyset.$j"; then
         printf '%s\n' "$j"
         return 0
       fi
@@ -2222,6 +2260,12 @@ EOF_D
   done < "$2"
 }
 
+# Every claude call must be a single turn: `--output-format text` prints the
+# result of every turn, so a wakeup or a background task's notification would add
+# a second marker block and break the parser.
+_VRL_CLAUDE=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 CLAUDE_CODE_DISABLE_CRON=1
+  claude --disallowedTools ScheduleWakeup,CronCreate,Monitor)
+
 # iteration <k>: spec "One iteration k", steps 1-8. Returns 0 to go on with
 # iteration k+1; every stop goes through finalize and does not return.
 iteration() {
@@ -2248,7 +2292,7 @@ iteration() {
   SDD_LOOP_PHASE=verify
   vout="$d/verify.$k.out"; verr="$d/verify.$k.err"
   run_child "$(_vrl_child_timeout "$TIMEOUT_MIN")" "$vout" "$verr" \
-    claude -p --session-id "$uuid" --plugin-dir "$PLUGIN_DIR" \
+    "${_VRL_CLAUDE[@]}" -p --session-id "$uuid" --plugin-dir "$PLUGIN_DIR" \
     --permission-mode bypassPermissions --output-format text "/sdd:verify $PLAN_REL --loop" \
     || _iter_stop 2 "cannot start the verify call" verify
   _iter_postconditions verify
@@ -2288,7 +2332,7 @@ iteration() {
   j=$(repeat_of "$KEYSETS_DIR/keyset.$k" "$k")
   if [ "$j" != none ]; then
     IT_DECISION="blocking issues: stop (repetition)"
-    _iter_stop 1 "suspected repetition (same blocking keys as iteration $j)" verify
+    _iter_stop 1 "suspected repetition (same blocking findings as iteration $j)" verify
   fi
   # 5. Max.
   if [ "$k" -ge "$MAX_ITER" ]; then
@@ -2319,7 +2363,7 @@ iteration() {
   UNVERIFIED_CHANGED_FILE=""
   rout="$d/revise.$k.out"; rerr="$d/revise.$k.err"
   run_child "$(_vrl_child_timeout "$TIMEOUT_MIN")" "$rout" "$rerr" \
-    claude -p --resume "$uuid" --plugin-dir "$PLUGIN_DIR" \
+    "${_VRL_CLAUDE[@]}" -p --resume "$uuid" --plugin-dir "$PLUGIN_DIR" \
     --permission-mode bypassPermissions --output-format text "$rprompt" \
     || _iter_stop 2 "cannot start the revise call" revise
   # Changed paths, while they can still be computed (also for the stop record).

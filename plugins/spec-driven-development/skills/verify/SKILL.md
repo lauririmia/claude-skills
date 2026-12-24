@@ -33,6 +33,7 @@ Loop mode is entered only when the arguments are exactly `<plan-path> --loop` (t
 In loop mode:
 
 - **Steps 1-5 run as usual**, including the Step 5 report. The skill is non-interactive, so every point where it would ask the user becomes a final `SDD-LOOP-VERDICT: ERROR <reason>` line instead (no question to the user): the base branch cannot be determined (Step 1b), a subagent dispatch failed or is unavailable or the review is incomplete (Step 2), or Codex is unavailable, exits non-zero or times out (Step 3). Stop at that point; no `SDD-LOOP-ISSUE:` lines are emitted for an ERROR.
+- **One turn only.** The script reads what this run prints and nothing runs after it: dispatch every subagent with `run_in_background: false`, run every command in the foreground, and never call `ScheduleWakeup`, `CronCreate` or `Monitor`.
 - **Step 6 and Step 7 are skipped.** The script owns the `## Verification` section of the issue log, and there is no finalize offer.
 - **The loop's own report** (`docs/<feature-id>-<slug>-<file-id>-PLAN[-N]-VERIFY.md`, written by the script between iterations) is not part of the implementation: leave it out of the review of the diff and of the Definition of Done, and never edit it.
 - **The skill must not modify** any tracked or untracked file, other than the Step 1b `git add -N` registrations. The script verifies this and aborts the loop otherwise. Do not fix anything.
@@ -97,9 +98,15 @@ Remember `<base>` and `<merge-base>` for the next two steps.
 
 ### Step 2 — Plan compliance review (Claude)
 
-Use the `Agent` tool with `subagent_type: "feature-dev:code-reviewer"` to run a plan-compliance review with this override (substitute the `<merge-base>` from Step 1b):
+The `feature-dev:code-reviewer` agent has no shell (no `Bash` tool), so it cannot run git: produce the diff for it first. Write it to `review.diff` inside the session scratchpad directory (fall back to `mktemp` if there is none), never inside the repository:
 
-> **OVERRIDE — focus:** Review the output of `git diff <merge-base>` (the branch's commits plus any uncommitted changes) against the plan read in Step 1. For each issue found, explicitly state which part of the plan it violates or misses. Ignore issues unrelated to the plan scope.
+```bash
+git diff <merge-base> > "<scratchpad>/review.diff"; wc -l "<scratchpad>/review.diff"
+```
+
+Then use the `Agent` tool with `subagent_type: "feature-dev:code-reviewer"` and `run_in_background: false` to run a plan-compliance review with this override (substitute the absolute paths of the diff file and of the plan, and the diff's line count):
+
+> **OVERRIDE — focus:** You have no shell; do not try to run commands. The diff under review (the branch's commits plus any uncommitted changes) is in `<diff-file>` (`<lines>` lines). Read all of it, in several `Read` calls with `offset`/`limit` if it is long, and review it against the plan in `<plan-file>`, which you read too. For each issue found, explicitly state which part of the plan it violates or misses. Ignore issues unrelated to the plan scope.
 
 Report only issues with confidence ≥ 80, as per the agent's standard threshold.
 

@@ -133,6 +133,12 @@ test_verify_loop_mode() {
     grep -qF -- "$s" "$VERIFY"
     assert_true "verify/SKILL.md loop mode contains '$s'" $?
   done
+  for s in "review.diff" "has no shell" "run_in_background: false" "ScheduleWakeup"; do
+    grep -qF -- "$s" "$VERIFY"
+    assert_true "verify/SKILL.md contains '$s'" $?
+  done
+  grep -qF -- 'Review the output of `git diff' "$VERIFY"
+  assert_false "verify/SKILL.md no longer asks the reviewer to run git diff" $?
   grep -qF -- "A PASS has no issue lines" "$VERIFY"
   assert_false "verify/SKILL.md no longer says a PASS has no issue lines" $?
 }
@@ -142,7 +148,7 @@ test_revise_loop_mode() {
   for s in "--loop" "SDD-LOOP-DISPOSITION:" "SDD-LOOP-REVISED:" "FIXED|NOT_REAL" \
            "P3" "does not touch" "## Verification" "## What was built" \
            "Steps 3 and 4 are replaced" "SDD-LOOP-REVISED: ERROR" "--tests <n>" "Test failure issue" \
-           "Never weaken a test" "never run in the loop"; do
+           "Never weaken a test" "never run in the loop" "run_in_background: false" "ScheduleWakeup"; do
     grep -qF -- "$s" "$REVISE"
     assert_true "revise/SKILL.md contains '$s'" $?
   done
