@@ -265,6 +265,30 @@ run_body() {
 # Succeeds when stdout has the exact line $1.
 has_line() { printf '%s\n' "$R_OUT" | grep -qxF -- "$1"; }
 
+# --skip-full: Phase A only; the full: line is still required but its command never runs.
+test_skip_full() {
+  REPO=$(mk_repo)
+  printf 'feature: touch ma\nfull: touch mb\n' > "$REPO/cmds"
+  R_OUT=$(cd "$REPO" && TMPDIR="$(mktemp -d "$TEST_ROOT/tmp.XXXXXX")" bash "$RUNNER" --skip-full "$REPO/cmds")
+  R_RC=$?
+  check_run_output "skip-full"
+  assert_eq 0 "$R_RC" "skip-full: exit code"
+  [ -e "$REPO/ma" ] && [ ! -e "$REPO/mb" ]
+  assert_true "skip-full: A ran, B did not" $?
+  has_line "PHASE B: SKIPPED"
+  assert_true "skip-full: PHASE B SKIPPED" $?
+  has_line "VERDICT: PASS"
+  assert_true "skip-full: VERDICT PASS" $?
+  printf 'feature: false\nfull: true\n' > "$REPO/cmds2"
+  R_OUT=$(cd "$REPO" && TMPDIR="$(mktemp -d "$TEST_ROOT/tmp.XXXXXX")" bash "$RUNNER" --skip-full "$REPO/cmds2")
+  R_RC=$?
+  assert_eq 1 "$R_RC" "skip-full: a failing A command still fails"
+  printf 'feature: true\n' > "$REPO/cmds3"
+  R_OUT=$(cd "$REPO" && TMPDIR="$(mktemp -d "$TEST_ROOT/tmp.XXXXXX")" bash "$RUNNER" --skip-full "$REPO/cmds3")
+  R_RC=$?
+  assert_eq 3 "$R_RC" "skip-full: the full: line is still required"
+}
+
 test_a_and_b_pass() {
   run_body 'feature: true
 extra: :
@@ -827,6 +851,7 @@ test_relative_path_from_nested_dir
 test_relative_tmpdir_from_nested_dir
 test_repo_path_with_spaces
 test_a_and_b_pass
+test_skip_full
 test_one_a_fails
 test_several_a_failures
 test_b_fails

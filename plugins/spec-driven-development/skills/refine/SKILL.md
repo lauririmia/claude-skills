@@ -28,6 +28,8 @@ Anything else, including a single quote, is refused with an explanation of what 
 Tell the user, once, before starting:
 
 - the loop runs every Claude call with `bypassPermissions` (no permission prompts), so it is for trusted repositories and plans only;
+- the loop runs only the plan's Feature tests (Phase A), never the full suite (it can take very long); a Feature test that fails after a revise does not stop the loop, it becomes a blocking issue of the next iteration, and the full suite is left to `sdd:finalize`;
+- the report is a normal file next to the plan (`docs/<feature-id>-<slug>-<N>-PLAN-VERIFY.md`, `<N>` = the next free file-id of the feature), not ignored by git: it shows up in `git status` and can be committed;
 - the run lives as long as this Claude Code session. For an overnight run independent of the session, give the direct terminal command (validated arguments single-quoted):
 
   ```

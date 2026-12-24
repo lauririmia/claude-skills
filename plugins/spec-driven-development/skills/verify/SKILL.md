@@ -34,6 +34,7 @@ In loop mode:
 
 - **Steps 1-5 run as usual**, including the Step 5 report. The skill is non-interactive, so every point where it would ask the user becomes a final `SDD-LOOP-VERDICT: ERROR <reason>` line instead (no question to the user): the base branch cannot be determined (Step 1b), a subagent dispatch failed or is unavailable or the review is incomplete (Step 2), or Codex is unavailable, exits non-zero or times out (Step 3). Stop at that point; no `SDD-LOOP-ISSUE:` lines are emitted for an ERROR.
 - **Step 6 and Step 7 are skipped.** The script owns the `## Verification` section of the issue log, and there is no finalize offer.
+- **The loop's own report** (`docs/<feature-id>-<slug>-<file-id>-PLAN[-N]-VERIFY.md`, written by the script between iterations) is not part of the implementation: leave it out of the review of the diff and of the Definition of Done, and never edit it.
 - **The skill must not modify** any tracked or untracked file, other than the Step 1b `git add -N` registrations. The script verifies this and aborts the loop otherwise. Do not fix anything.
 - **Marker lines.** The markers must be in the FINAL assistant message (the script reads only the last message), each on its own line starting at column 0, outside any code fence, after the usual report:
   1. `SDD-LOOP-BASE: <branch> <commit>` exactly once: the base branch name and the full commit hash of the base that Step 1b resolved and the review used (`git rev-parse <base>`). Omit it only for an ERROR verdict that occurred before the base was determined.

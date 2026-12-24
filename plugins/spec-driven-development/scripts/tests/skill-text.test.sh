@@ -141,7 +141,8 @@ test_revise_loop_mode() {
   local s
   for s in "--loop" "SDD-LOOP-DISPOSITION:" "SDD-LOOP-REVISED:" "FIXED|NOT_REAL" \
            "P3" "does not touch" "## Verification" "## What was built" \
-           "Steps 3 and 4 are replaced" "SDD-LOOP-REVISED: ERROR"; do
+           "Steps 3 and 4 are replaced" "SDD-LOOP-REVISED: ERROR" "--tests <n>" "Test failure issue" \
+           "Never weaken a test" "never run in the loop"; do
     grep -qF -- "$s" "$REVISE"
     assert_true "revise/SKILL.md contains '$s'" $?
   done
