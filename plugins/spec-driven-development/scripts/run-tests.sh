@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Deterministic test runner for sdd skills.
-# Usage: bash run-tests.sh <commands-file>
+# Usage: bash run-tests.sh [--skip-full] <commands-file>
+# --skip-full: run Phase A only; the `full:` line is still required and validated
+# but never run (Phase B: SKIPPED). Used by the verify/revise loop, which leaves
+# the full suite to sdd:finalize.
 # Commands file: one `feature: <cmd>`, `extra: <cmd>` or `full: <cmd>` per line;
 # blank lines and `#` lines are ignored; exactly one `full:` line.
 # Exit codes: 0 = PASS, 1 = FAIL, 3 = ERROR.
@@ -45,7 +48,12 @@ trim_leading() {
 
 # --- Commands file -----------------------------------------------------------
 
-[ "$#" -eq 1 ] || fail_pre "usage: run-tests.sh <commands-file>"
+SKIP_FULL=0
+if [ "${1:-}" = "--skip-full" ]; then
+  SKIP_FULL=1
+  shift
+fi
+[ "$#" -eq 1 ] || fail_pre "usage: run-tests.sh [--skip-full] <commands-file>"
 CMDS_FILE="$1"
 case "$CMDS_FILE" in
   /*) ;;
@@ -300,7 +308,7 @@ while [ -z "$OUTCOME" ] && [ "$i" -lt "$A_TOTAL" ]; do
 done
 
 # Phase B: only when every Phase A command passed.
-if [ -z "$OUTCOME" ] && [ "$FAIL_COUNT" -eq 0 ]; then
+if [ -z "$OUTCOME" ] && [ "$FAIL_COUNT" -eq 0 ] && [ "$SKIP_FULL" -eq 0 ]; then
   run_cmd B1 "$FULL_CMD"
   rc=$?
   if [ -z "$OUTCOME" ]; then

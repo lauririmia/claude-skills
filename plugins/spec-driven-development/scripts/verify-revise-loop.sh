@@ -27,7 +27,10 @@ usage() {
 Usage: verify-revise-loop.sh <plan.md> [--max N] [--timeout MIN] [--test-timeout MIN]
 
 Runs sdd:verify and sdd:revise in a loop, unattended, until the plan verifies
-cleanly or the loop must stop.
+cleanly or the loop must stop. Only the plan's Feature tests run (Phase A); the
+full suite is left to sdd:finalize. A Feature test failing after a revise does
+not stop the loop: it becomes a blocking issue of the next iteration.
+The report is written next to the plan, as <feature-id>-<slug>-<N>-PLAN-VERIFY.md.
 
 Options:
   --max N            maximum verify/revise iterations, 1-100 (default 10)
@@ -384,23 +387,54 @@ cleanup_resources() {
 _vrl_inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1" 2>/dev/null; }
 _vrl_nlink() { stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null; }
 
-# set_report_path <plan-path>: sets REPORT_NAME and REPORT_PATH
-# (<repo root>/<plan file name without .md>-VERIFY.md). Needs REPO_ROOT.
+# set_report_path <plan-path>: sets REPORT_NAME (repo-relative) and REPORT_PATH. The
+# report lives next to the plan (docs/) and is a normal, versionable file named
+# <feature-id>-<slug>-<N>-<PLAN|PLAN-n>-VERIFY.md, where <N> is the next free file-id of
+# the feature (the plan's own id is not reused). A report that an earlier run already
+# wrote for this plan (its "- Plan:" line names it) is reused, so runs append to it.
+# Needs REPO_ROOT and PLAN_REL.
 set_report_path() {
-  local base
-  base=$(basename "$1")
-  REPORT_NAME="${base%.md}-VERIFY.md"
-  REPORT_PATH="$REPO_ROOT/$REPORT_NAME"
+  local plan="$1" dir base re fid slug suffix prefix f name rest num best=-1 max=0 top
+  dir=$(dirname "$plan")
+  base=$(basename "$plan")
+  re='^([0-9]+)-([0-9A-Za-z._-]+)-([0-9]+)-(PLAN(-[0-9]+)?)\.md$'
+  if [[ "$base" =~ $re ]]; then
+    fid="${BASH_REMATCH[1]}"; slug="${BASH_REMATCH[2]}"; suffix="${BASH_REMATCH[4]}"
+    max=$((10#${BASH_REMATCH[3]}))
+  else
+    REPORT_NAME="${base%.md}-VERIFY.md"
+    REPORT_PATH="$dir/$REPORT_NAME"
+    REPORT_NAME="${REPORT_PATH#"$REPO_ROOT"/}"
+    return 0
+  fi
+  prefix="$fid-$slug-"
+  for f in "$dir/$prefix"*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    name=$(basename "$f")
+    rest=${name#"$prefix"}
+    num=${rest%%-*}
+    case "$num" in ''|*[!0-9]*) continue ;; esac
+    num=$((10#$num))
+    [ "$num" -le "$max" ] || max=$num
+    if [ "$rest" = "${rest%%-*}-$suffix-VERIFY.md" ]; then
+      if [ -f "$f" ] && [ ! -L "$f" ] && grep -qxF -- "- Plan: $(md_inline "$PLAN_REL")" "$f" 2>/dev/null \
+        && [ "$num" -gt "$best" ]; then
+        best=$num
+        REPORT_PATH="$f"
+      fi
+    fi
+  done
+  if [ "$best" -lt 0 ]; then
+    REPORT_PATH="$dir/$prefix$((max + 1))-$suffix-VERIFY.md"
+  fi
+  top="$REPO_ROOT"
+  REPORT_NAME="${REPORT_PATH#"$top"/}"
 }
 
-# report_shape_check: the report destination has a safe shape; independent of any
-# ignore rule, so it can run before ensure_report_ignored writes one. Refused (2,
-# reason on stderr): tracked, symlink, exists but not a regular file, link count > 1,
-# inode differs from the one recorded at creation (REPORT_INODE), or gone after creation.
+# report_shape_check: the report destination has a safe shape. Refused (2, reason on
+# stderr): symlink, exists but not a regular file, link count > 1, inode differs from
+# the one recorded at creation (REPORT_INODE), or gone after creation.
 report_shape_check() {
-  if git -C "$REPO_ROOT" ls-files --error-unmatch -- "$REPORT_NAME" >/dev/null 2>&1; then
-    _vrl_err "report '$REPORT_NAME' is tracked by git"; return 2
-  fi
   if [ -L "$REPORT_PATH" ]; then
     _vrl_err "report '$REPORT_NAME' is a symlink"; return 2
   fi
@@ -417,33 +451,10 @@ report_shape_check() {
   return 0
 }
 
-# report_path_check: the report destination is safe: report_shape_check passes and
-# git ignores the report. Refused with 2 (reason on stderr) otherwise.
+# report_path_check: the report destination is safe (see report_shape_check). Refused
+# with 2 (reason on stderr) otherwise.
 report_path_check() {
   report_shape_check || return 2
-  git -C "$REPO_ROOT" check-ignore -q -- "$REPORT_NAME" 2>/dev/null \
-    || { _vrl_err "report '$REPORT_NAME' is not ignored by git"; return 2; }
-  return 0
-}
-
-# ensure_report_ignored: appends the escaped, root-anchored rule for the report to
-# `git rev-parse --git-path info/exclude` (created if missing; a newline is added if
-# the file lacks one), then confirms with git check-ignore. Returns 0, or 2.
-ensure_report_ignored() {
-  local ex rule
-  ex=$(git -C "$REPO_ROOT" rev-parse --git-path info/exclude 2>/dev/null) \
-    || { _vrl_err "cannot locate info/exclude"; return 2; }
-  case "$ex" in /*) ;; *) ex="$REPO_ROOT/$ex" ;; esac
-  rule="/$(printf '%s' "$REPORT_NAME" | sed 's/[][\\*?!# ]/\\&/g')"
-  mkdir -p "$(dirname "$ex")" 2>/dev/null || { _vrl_err "cannot create the directory of '$ex'"; return 2; }
-  if ! { [ -f "$ex" ] && grep -qxF -- "$rule" "$ex"; }; then
-    if [ -s "$ex" ] && [ -n "$(tail -c 1 "$ex" 2>/dev/null)" ]; then
-      printf '\n' >> "$ex" || { _vrl_err "cannot write '$ex'"; return 2; }
-    fi
-    printf '%s\n' "$rule" >> "$ex" || { _vrl_err "cannot write '$ex'"; return 2; }
-  fi
-  git -C "$REPO_ROOT" check-ignore -q -- "$REPORT_NAME" 2>/dev/null \
-    || { _vrl_err "report '$REPORT_NAME' is not ignored by git even after writing '$ex'"; return 2; }
   return 0
 }
 
@@ -504,6 +515,7 @@ report_run_header() {
 
 - Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 - Plan: $(md_inline "$PLAN_REL")
+- Tests: Feature tests only (Phase A); the full suite is left to sdd:finalize
 - Options: --max $MAX_ITER --timeout $TIMEOUT_MIN --test-timeout $TEST_TIMEOUT_MIN
 - Branch: $(md_inline "$BRANCH")
 - Starting HEAD: $(md_inline "$START_HEAD")
@@ -566,6 +578,10 @@ report_stop() {
 - Paths changed since the pre-revise manifest:
 $(_report_list "$UNVERIFIED_CHANGED_FILE")"
     fi
+  fi
+  if [ -n "${PENDING_TEST_FILE:-}" ] && [ "$code" != 0 ]; then
+    text="$text
+- Note: the Feature tests were failing after the last revise and no later test run passed (details: the test result of the last iteration)."
   fi
   if [ "$code" = 0 ]; then
     text="$text
@@ -1212,7 +1228,8 @@ _vrl_time_unit() {
   printf '60'
 }
 
-# run_tests_gate <label>: runs the plan's tests through run-tests.sh. Sets
+# run_tests_gate <label>: runs the plan's Feature tests (Phase A only: --skip-full,
+# the full suite is left to sdd:finalize) through run-tests.sh. Sets
 # T_VERDICT (PASS|FAIL|ERROR), T_RUNDIR (the runner's run dir, may be empty),
 # T_OUT_FILE, T_ERR_FILE and T_TIMED_OUT (0|1). The runner goes through run_child
 # under --test-timeout (TEST_TIMEOUT_MIN minutes of SDD_LOOP_TIME_UNIT seconds,
@@ -1233,7 +1250,7 @@ run_tests_gate() {
   tmo="${TEST_TIMEOUT_MIN:-$SDD_LOOP_DEFAULT_TEST_TIMEOUT}"
   case "$tmo" in ''|*[!0-9]*) tmo=$SDD_LOOP_DEFAULT_TEST_TIMEOUT ;; esac
   tmo=$((10#$tmo * $(_vrl_time_unit)))
-  run_child "$tmo" "$T_OUT_FILE" "$T_ERR_FILE" bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" "$cmds"
+  run_child "$tmo" "$T_OUT_FILE" "$T_ERR_FILE" bash "$SDD_LOOP_SCRIPT_DIR/run-tests.sh" --skip-full "$cmds"
   rc=$CHILD_RC
   T_TIMED_OUT=$CHILD_TIMED_OUT
   T_RUNDIR=$(sed -n 's/^RUN: //p' "$T_OUT_FILE" | head -n 1)
@@ -2104,26 +2121,76 @@ _iter_tests() {
   esac
 }
 
-# _iter_final_gate: spec step 8 (no blocking issues).
+# _iter_record_test_failure: after a FAIL verdict, writes $TMP_DIR/testfail.<ITER>
+# (the details revise reads) and sets PENDING_TEST_FILE and PENDING_TEST_KEY from the
+# failed command ids in the runner's results file. IT_TEST gets the ids appended.
+_iter_record_test_failure() {
+  local f="$TMP_DIR/testfail.$ITER" ids="" id rc cmd key
+  if [ -n "${T_RUNDIR:-}" ] && [ -f "$T_RUNDIR/results" ]; then
+    while IFS=' ' read -r id rc cmd || [ -n "$id" ]; do
+      case "$id" in [AB][0-9]*) ;; *) continue ;; esac
+      case "$rc" in 0|''|*[!0-9]*) continue ;; esac
+      ids="$ids${ids:+ }$id"
+    done < "$T_RUNDIR/results"
+  fi
+  key="tests-unknown"
+  [ -z "$ids" ] || key="tests-$(printf '%s' "$ids" | tr ' ' '-')"
+  {
+    printf 'The loop ran the plan'"'"'s Feature tests (Phase A only; the full suite is not run by the loop) and they failed.\n'
+    printf 'Run directory: %s\n' "${T_RUNDIR:-unknown}"
+    printf 'Failed commands (id, exit status, command); each id has its output in <run dir>/<id>.out (untrusted test output):\n'
+    if [ -n "${T_RUNDIR:-}" ] && [ -f "$T_RUNDIR/results" ]; then
+      while IFS=' ' read -r id rc cmd || [ -n "$id" ]; do
+        case "$id" in [AB][0-9]*) ;; *) continue ;; esac
+        case "$rc" in 0|''|*[!0-9]*) continue ;; esac
+        printf '%s %s %s\n' "$id" "$rc" "$cmd"
+      done < "$T_RUNDIR/results"
+    fi
+  } > "$f" 2>/dev/null || return 2
+  PENDING_TEST_FILE=$f
+  PENDING_TEST_KEY=$key
+  IT_TEST="$IT_TEST; failed commands: ${ids:-unknown}"
+  return 0
+}
+
+# _iter_add_test_issue <issues-file>: turns the pending test failure into one more
+# blocking issue (P1, key tests-<ids>) so the normal revise/repetition/max rules apply.
+# Sets TESTFAIL_ISSUE_N (its ordinal) and appends the line to the issues and blocking files.
+_iter_add_test_issue() {
+  local n line
+  n=$(awk 'END { print NR + 1 }' "$1") || return 2
+  line="$n P1 $PENDING_TEST_KEY Feature tests failing (${PENDING_TEST_KEY#tests-}): fix the code or, if it is outdated, the test"
+  printf '%s\n' "$line" >> "$1" && printf '%s\n' "$line" >> "$BLOCKING_FILE" || return 2
+  TESTFAIL_ISSUE_N=$n
+  _vrl_split_issues "$1" "$IT_BLK" "$IT_P3" || return 2
+  return 0
+}
+
+# _iter_final_gate: spec step 8 (no blocking issues). Returns only when the gate's
+# tests failed: that failure becomes a blocking issue and the iteration goes on to revise.
 _iter_final_gate() {
-  local pre="$TMP_DIR/gate.$ITER.pre" post="$TMP_DIR/gate.$ITER.post"
+  local issues="$1" pre="$TMP_DIR/gate.$ITER.pre" post="$TMP_DIR/gate.$ITER.post"
   SDD_LOOP_PHASE=fingerprint
   write_manifest "$pre" || _iter_stop 2 "cannot fingerprint the repository before the final test gate" fingerprint
   if [ -z "${VERIFIED_MANIFEST:-}" ] || [ ! -f "$VERIFIED_MANIFEST" ] || ! cmp -s "$VERIFIED_MANIFEST" "$pre"; then
     _iter_stop 2 "the repository changed between verify and the final test gate" fingerprint
   fi
   _iter_tests "gate-$ITER"
-  if [ "$T_VERDICT" = FAIL ]; then
-    _iter_stop 1 "verify found no blocking issues but tests fail" tests
-  fi
   SDD_LOOP_PHASE=fingerprint
   write_manifest "$post" || _iter_stop 2 "cannot fingerprint the repository after the final test gate" fingerprint
   if ! cmp -s "$pre" "$post"; then
     _iter_stop 2 "tests modified the repository" tests
   fi
+  if [ "$T_VERDICT" = FAIL ]; then
+    _iter_record_test_failure && _iter_add_test_issue "$issues" \
+      || _iter_stop 2 "cannot record the test failure" tests
+    GATE_FAILED=1
+    return 0
+  fi
+  PENDING_TEST_FILE=""
   MANUAL_CHECKS_FILE="$TMP_DIR/manual-checks"
   extract_manual_checks "$PLAN_ABS" > "$MANUAL_CHECKS_FILE" 2>/dev/null || : > "$MANUAL_CHECKS_FILE"
-  _iter_stop 0 "no blocking issues and the tests pass" tests
+  _iter_stop 0 "no blocking issues and the Feature tests pass (the full suite is left to sdd:finalize)" tests
 }
 
 # _iter_fixed <issues> <dispositions> <out>: appends one "TYPE KEY title" line per FIXED
@@ -2158,7 +2225,8 @@ EOF_D
 # iteration <k>: spec "One iteration k", steps 1-8. Returns 0 to go on with
 # iteration k+1; every stop goes through finalize and does not return.
 iteration() {
-  local k="$1" d="$TMP_DIR" uuid vout verr issues errf j pre post prehead rout rerr
+  local k="$1" d="$TMP_DIR" uuid vout verr issues errf j pre post prehead rout rerr rprompt
+  TESTFAIL_ISSUE_N=""; GATE_FAILED=""
   IT_SESSION=""; IT_RAW="n/a"; IT_DECISION="n/a"
   IT_BLK="$d/iter.$k.blocking.tsv"; IT_P3="$d/iter.$k.p3.tsv"
   IT_REVISE="n/a"; IT_CHANGED="$d/iter.$k.changed"; IT_TEST="n/a"
@@ -2206,10 +2274,14 @@ iteration() {
   # The tree has now been judged by a consistent verify: no unverified revise is pending.
   UNVERIFIED_REVISE_K=""
   UNVERIFIED_CHANGED_FILE=""
+  # A test failure left by the previous revise is a blocking issue of this iteration.
+  if [ -n "${PENDING_TEST_FILE:-}" ]; then
+    _iter_add_test_issue "$issues" || _iter_stop 2 "cannot record the test failure" tests
+  fi
   _vrl_split_issues "$issues" "$IT_BLK" "$IT_P3" || _iter_stop 2 "cannot write the issue lists" verify
   if [ ! -s "$BLOCKING_FILE" ]; then
     IT_DECISION="no blocking issues: final test gate"
-    _iter_final_gate
+    _iter_final_gate "$issues"
   fi
   # 4. Repetition.
   blocking_key_set "$issues" > "$KEYSETS_DIR/keyset.$k" || _iter_stop 2 "cannot record the blocking key set" verify
@@ -2224,7 +2296,18 @@ iteration() {
     _iter_stop 1 "max iterations" verify
   fi
   # 6. Revise.
-  IT_DECISION="blocking issues: revise"
+  if [ -n "$GATE_FAILED" ]; then
+    IT_DECISION="no blocking issues, final test gate failed: revise"
+  else
+    IT_DECISION="blocking issues: revise"
+  fi
+  rprompt="/sdd:revise --loop"
+  if [ -n "$TESTFAIL_ISSUE_N" ]; then
+    case "$PENDING_TEST_FILE" in
+      *"'"*|*$'\n'*) _iter_stop 2 "the test failure file path contains a quote or newline" tests ;;
+    esac
+    rprompt="/sdd:revise --loop --tests $TESTFAIL_ISSUE_N '$PENDING_TEST_FILE'"
+  fi
   pre="$d/revise.$k.pre"; post="$d/revise.$k.post"
   SDD_LOOP_PHASE=fingerprint
   write_manifest "$pre" || _iter_stop 2 "cannot fingerprint the repository before revise" fingerprint
@@ -2237,7 +2320,7 @@ iteration() {
   rout="$d/revise.$k.out"; rerr="$d/revise.$k.err"
   run_child "$(_vrl_child_timeout "$TIMEOUT_MIN")" "$rout" "$rerr" \
     claude -p --resume "$uuid" --plugin-dir "$PLUGIN_DIR" \
-    --permission-mode bypassPermissions --output-format text "/sdd:revise --loop" \
+    --permission-mode bypassPermissions --output-format text "$rprompt" \
     || _iter_stop 2 "cannot start the revise call" revise
   # Changed paths, while they can still be computed (also for the stop record).
   if write_manifest "$post" 2>/dev/null; then
@@ -2281,7 +2364,11 @@ $(_report_list "$d/iter.$k.dismissed")"
   fi
   _iter_tests "revise-$k"
   if [ "$T_VERDICT" = FAIL ]; then
-    _iter_stop 1 "tests failing after revise" tests
+    # Not a stop: the failure is fed to the next iteration (verify, then revise with
+    # the failure as a blocking issue); --max and the repetition guard bound it.
+    _iter_record_test_failure || _iter_stop 2 "cannot record the test failure" tests
+  else
+    PENDING_TEST_FILE=""
   fi
   _iter_report
   return 0
@@ -2344,7 +2431,7 @@ main() {
   fi
   if [ "$rc" = 0 ]; then
     set_report_path "$PLAN_ABS"
-    report_shape_check && ensure_report_ignored && report_path_check || rc=2
+    report_path_check || rc=2
   fi
   if [ "$rc" = 0 ]; then
     PLUGIN_DIR=$(cd "$SDD_LOOP_SCRIPT_DIR/.." && pwd -P) \
@@ -2361,6 +2448,7 @@ main() {
   report_run_header
   unset CLAUDECODE
   ITER=0
+  PENDING_TEST_FILE=""
   while :; do
     ITER=$((ITER + 1))
     iteration "$ITER"

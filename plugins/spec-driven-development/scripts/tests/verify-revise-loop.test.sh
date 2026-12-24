@@ -592,110 +592,71 @@ HDR='PLAN_REL=docs/plan.md; MAX_ITER=3; TIMEOUT_MIN=4; TEST_TIMEOUT_MIN=5; BRANC
 test_report_set_path() {
   local r rp
   r=$(mk_loop_repo); rp=$(cd "$r" && pwd -P)
-  rrun "$r" 'set_report_path /a/b/02-foo-4-PLAN.md; echo "$REPORT_NAME|$REPORT_PATH"'
-  assert_eq "02-foo-4-PLAN-VERIFY.md|$rp/02-foo-4-PLAN-VERIFY.md" "$R2_OUT" "report path: name without .md + -VERIFY.md at repo root"
-}
-test_ensure_report_ignored() {
-  local r ex wt n name
-  r=$(mk_loop_repo); ex="$r/.git/info/exclude"
-  rrun "$r" 'ensure_report_ignored'
-  assert_eq 0 "$R2_RC" "ignore: ok"
-  assert_true "ignore: rule written" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
-  assert_true "ignore: check-ignore agrees" "$(git -C "$r" check-ignore -q -- "$RNAME"; echo $?)"
-  rrun "$r" 'ensure_report_ignored'
-  assert_eq 1 "$(grep -cxF "/$RNAME" "$ex")" "ignore: idempotent, rule present once"
-  rm -f "$ex"
-  rrun "$r" 'ensure_report_ignored'
-  assert_eq 0 "$R2_RC" "ignore: missing exclude file created"
-  assert_true "ignore: rule in recreated file" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
-  printf 'keepme' > "$ex"
-  rrun "$r" 'ensure_report_ignored'
-  assert_eq 0 "$R2_RC" "ignore: exclude without trailing newline ok"
-  assert_true "ignore: old last line kept intact" "$(grep -qxF keepme "$ex"; echo $?)"
-  assert_true "ignore: rule on its own line" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
-  # linked worktree: git's own info/exclude for that worktree
-  wt="$TEST_ROOT/wt-ign.$$"
-  git -C "$r" worktree add -q -b feature/z "$wt" main >/dev/null 2>&1
-  rrun "$wt" 'ensure_report_ignored; git rev-parse --git-path info/exclude'
-  assert_eq 0 "$R2_RC" "ignore: linked worktree ok"
-  case "$R2_OUT" in /*) ex="$R2_OUT" ;; *) ex="$wt/$R2_OUT" ;; esac
-  assert_true "ignore: linked worktree rule in its exclude file" "$(grep -qxF "/$RNAME" "$ex"; echo $?)"
-  assert_true "ignore: linked worktree check-ignore" "$(git -C "$wt" check-ignore -q -- "$RNAME"; echo $?)"
-  # a negation in .gitignore overrides info/exclude -> refused
-  r=$(mk_loop_repo)
-  printf '!/%s\n' "$RNAME" >> "$r/.gitignore"
-  rrun "$r" 'ensure_report_ignored'
-  assert_eq 2 "$R2_RC" "ignore: negation rule refused"
-  assert_true "ignore: negation reason" "$(printf '%s' "$R2_ERR" | grep -q 'not ignored'; echo $?)"
-  assert_eq "" "$R2_OUT" "ignore: nothing on stdout"
-  # metacharacters are escaped, not interpreted
-  r=$(mk_loop_repo)
-  for name in 'a\b' 'a*b' 'a?b' 'a[b' 'a!b' 'a#b' ' lead' 'trail '; do
-    RNAME="$name"
-    rrun "$r" 'ensure_report_ignored'
-    assert_eq 0 "$R2_RC" "escape: [$name] accepted"
-    assert_true "escape: [$name] ignored" "$(git -C "$r" check-ignore -q -- "$name"; echo $?)"
-  done
-  RNAME='x-1-PLAN-VERIFY.md'
-  assert_false "escape: * is literal" "$(git -C "$r" check-ignore -q -- aXb; echo $?)"
-  assert_false "escape: ? is literal" "$(git -C "$r" check-ignore -q -- aZb; echo $?)"
-  n=$(git -C "$r" check-ignore -q -- other.md; echo $?)
-  assert_eq 1 "$n" "escape: unrelated file not ignored"
+  mkdir -p "$r/docs"
+  # next free file-id of the feature, next to the plan (the plan's own id is not reused)
+  rrun "$r" 'PLAN_REL=docs/02-foo-4-PLAN.md; set_report_path "$REPO_ROOT/$PLAN_REL"; echo "$REPORT_NAME|$REPORT_PATH"'
+  assert_eq "docs/02-foo-5-PLAN-VERIFY.md|$rp/docs/02-foo-5-PLAN-VERIFY.md" "$R2_OUT" "report path: plan id + 1, in the plan's directory"
+  # the highest id among the feature's files wins; other features are ignored
+  : > "$r/docs/02-foo-7-SPEC.md"; : > "$r/docs/03-foo-9-SPEC.md"; : > "$r/docs/02-foobar-12-SPEC.md"
+  rrun "$r" 'PLAN_REL=docs/02-foo-4-PLAN.md; set_report_path "$REPO_ROOT/$PLAN_REL"; echo "$REPORT_NAME"'
+  assert_eq "docs/02-foo-8-PLAN-VERIFY.md" "$R2_OUT" "report path: highest id of the feature + 1"
+  # a report this plan already has (its Plan line) is reused, so runs append to it
+  printf '# x\n\n- Plan: `docs/02-foo-4-PLAN.md`\n' > "$r/docs/02-foo-8-PLAN-VERIFY.md"
+  rrun "$r" 'PLAN_REL=docs/02-foo-4-PLAN.md; set_report_path "$REPO_ROOT/$PLAN_REL"; echo "$REPORT_NAME"'
+  assert_eq "docs/02-foo-8-PLAN-VERIFY.md" "$R2_OUT" "report path: existing report of the plan reused"
+  # a report of another plan is not reused
+  rrun "$r" 'PLAN_REL=docs/02-foo-6-PLAN.md; set_report_path "$REPO_ROOT/$PLAN_REL"; echo "$REPORT_NAME"'
+  assert_eq "docs/02-foo-9-PLAN-VERIFY.md" "$R2_OUT" "report path: another plan's report not reused"
+  # an issue plan keeps its -N
+  rrun "$r" 'PLAN_REL=docs/02-foo-4-PLAN-2.md; set_report_path "$REPO_ROOT/$PLAN_REL"; echo "$REPORT_NAME"'
+  assert_eq "docs/02-foo-9-PLAN-2-VERIFY.md" "$R2_OUT" "report path: PLAN-N plan"
 }
 test_report_path_check() {
   local r
   r=$(mk_loop_repo)
   rrun "$r" 'report_path_check'
-  assert_eq 2 "$R2_RC" "path check: not ignored refused"
-  assert_true "path check: not-ignored reason" "$(printf '%s' "$R2_ERR" | grep -q 'not ignored'; echo $?)"
-  rrun "$r" 'ensure_report_ignored; report_path_check'
-  assert_eq 0 "$R2_RC" "path check: missing but ignored ok"
-  rrun "$r" 'ensure_report_ignored; echo a > "$REPORT_PATH"; report_path_check'
-  assert_eq 0 "$R2_RC" "path check: regular ignored file ok"
-  # tracked
+  assert_eq 0 "$R2_RC" "path check: missing report ok"
+  rrun "$r" 'echo a > "$REPORT_PATH"; report_path_check'
+  assert_eq 0 "$R2_RC" "path check: regular file ok"
+  # tracked and not ignored: allowed (the report is a normal versioned file)
   r=$(mk_loop_repo)
-  rrun "$r" 'ensure_report_ignored; echo a > "$REPORT_NAME"; git add -f "$REPORT_NAME"; git commit -q -m t; report_path_check'
-  assert_eq 2 "$R2_RC" "path check: tracked refused"
-  assert_true "path check: tracked reason" "$(printf '%s' "$R2_ERR" | grep -q 'tracked'; echo $?)"
+  rrun "$r" 'echo a > "$REPORT_NAME"; git add "$REPORT_NAME"; git commit -q -m t; report_path_check'
+  assert_eq 0 "$R2_RC" "path check: tracked report allowed"
   # symlink
   r=$(mk_loop_repo)
-  rrun "$r" 'ensure_report_ignored; echo a > t.txt; ln -s t.txt "$REPORT_NAME"; report_path_check'
+  rrun "$r" 'echo a > t.txt; ln -s t.txt "$REPORT_NAME"; report_path_check'
   assert_eq 2 "$R2_RC" "path check: symlink refused"
   assert_true "path check: symlink reason" "$(printf '%s' "$R2_ERR" | grep -q 'symlink'; echo $?)"
   # directory
   r=$(mk_loop_repo)
-  rrun "$r" 'ensure_report_ignored; mkdir "$REPORT_NAME"; report_path_check'
+  rrun "$r" 'mkdir "$REPORT_NAME"; report_path_check'
   assert_eq 2 "$R2_RC" "path check: directory refused"
   assert_true "path check: directory reason" "$(printf '%s' "$R2_ERR" | grep -q 'regular file'; echo $?)"
   # hardlink
   r=$(mk_loop_repo)
-  rrun "$r" 'ensure_report_ignored; echo a > "$REPORT_NAME"; ln "$REPORT_NAME" other.lnk; report_path_check'
+  rrun "$r" 'echo a > "$REPORT_NAME"; ln "$REPORT_NAME" other.lnk; report_path_check'
   assert_eq 2 "$R2_RC" "path check: hard link refused"
   assert_true "path check: hard link reason" "$(printf '%s' "$R2_ERR" | grep -q 'link count'; echo $?)"
-  # negation after the exclude rule was written
-  r=$(mk_loop_repo)
-  rrun "$r" 'ensure_report_ignored; printf "!/%s\n" "$REPORT_NAME" >> .gitignore; report_path_check'
-  assert_eq 2 "$R2_RC" "path check: negation refused"
 }
 test_report_write() {
   local r before
   r=$(mk_loop_repo)
   # inode swap between two writes
-  rrun "$r" 'RUN_ID=r; ensure_report_ignored; report_write one; echo z > n.tmp; mv n.tmp "$REPORT_NAME"; report_write two; echo notreached'
+  rrun "$r" 'RUN_ID=r; report_write one; echo z > n.tmp; mv n.tmp "$REPORT_NAME"; report_write two; echo notreached'
   assert_eq 2 "$R2_RC" "write: inode swap exits 2"
   assert_eq "SDD-LOOP-EXIT: r 2" "$R2_OUT" "write: inode swap, only EXIT line"
   assert_true "write: inode swap reason" "$(printf '%s' "$R2_ERR" | grep -q 'changed'; echo $?)"
   assert_eq "z" "$(cat "$r/$RNAME")" "write: swapped file untouched"
   # plain appends keep order, text taken verbatim
   r=$(mk_loop_repo)
-  rrun "$r" 'ensure_report_ignored; report_write "first line"; report_write "second line"; cat "$REPORT_PATH"'
+  rrun "$r" 'report_write "first line"; report_write "second line"; cat "$REPORT_PATH"'
   assert_eq "first line
 second line" "$R2_OUT" "write: appends in order"
   # unwritable report -> status 2 and a reason on stderr
   if [ "$(id -u)" != 0 ]; then
     r=$(mk_loop_repo)
     : > "$r/$RNAME"; chmod 444 "$r/$RNAME"
-    rrun "$r" 'RUN_ID=r; ensure_report_ignored; report_write hi; echo notreached'
+    rrun "$r" 'RUN_ID=r; report_write hi; echo notreached'
     assert_eq 2 "$R2_RC" "write: unwritable report exits 2"
     assert_eq "SDD-LOOP-EXIT: r 2" "$R2_OUT" "write: unwritable, only EXIT line"
     assert_true "write: unwritable reason on stderr" "$(printf '%s' "$R2_ERR" | grep -qi 'report'; echo $?)"
@@ -704,9 +665,9 @@ second line" "$R2_OUT" "write: appends in order"
   # append-only across runs
   r=$(mk_loop_repo)
   printf 'a.txt\n' > "$r/dirty.lst"
-  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header; cp "$REPORT_PATH" first.copy'
+  rrun "$r" "$HDR"' report_run_header; cp "$REPORT_PATH" first.copy'
   before=$(wc -c < "$r/first.copy" | tr -d ' ')
-  rrun "$r" "$HDR"' RUN_ID=r2; ensure_report_ignored; report_run_header'
+  rrun "$r" "$HDR"' RUN_ID=r2; report_run_header'
   assert_eq 2 "$(grep -c '^## Run ' "$r/$RNAME")" "append: two Run sections"
   assert_eq "$(cat "$r/first.copy")" "$(head -c "$before" "$r/$RNAME")" "append: first run untouched"
 }
@@ -747,7 +708,7 @@ test_report_header_iteration_stop() {
   local r rep f
   r=$(mk_loop_repo); rep="$r/$RNAME"
   printf 'a.txt\nb c.txt\n' > "$r/dirty.lst"
-  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header'
+  rrun "$r" "$HDR"' report_run_header'
   assert_true "header: run heading" "$(grep -q '^## Run r1$' "$rep"; echo $?)"
   assert_true "header: plan" "$(grep -qF 'docs/plan.md' "$rep"; echo $?)"
   assert_true "header: options" "$(grep -qF -e '--max 3' -e '--timeout 4' "$rep"; echo $?)"
@@ -758,7 +719,7 @@ test_report_header_iteration_stop() {
   assert_true "header: dirty path with space" "$(grep -qF 'b c.txt' "$rep"; echo $?)"
   # no dirty paths
   r=$(mk_loop_repo); rep="$r/$RNAME"; : > "$r/dirty.lst"
-  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header'
+  rrun "$r" "$HDR"' report_run_header'
   assert_true "header: no dirty paths says none" "$(grep -qx '  - none' "$rep"; echo $?)"
   # iteration with heading-injection attempts in titles
   f="$r/blocking.lst"
@@ -793,17 +754,17 @@ test_report_header_iteration_stop() {
   # stop: success lists manual checks, no unverified note
   r=$(mk_loop_repo); rep="$r/$RNAME"
   printf 'check the UI\n' > "$r/manual.lst"
-  rrun "$r" "$HDR"' ensure_report_ignored; MANUAL_CHECKS_FILE="'"$r"'/manual.lst"; report_stop "clean verify" verify 0'
+  rrun "$r" "$HDR"' MANUAL_CHECKS_FILE="'"$r"'/manual.lst"; report_stop "clean verify" verify 0'
   assert_true "stop success: manual checks" "$(grep -qF 'check the UI' "$rep"; echo $?)"
   assert_false "stop success: no unverified note" "$(grep -qF 'are unverified' "$rep"; echo $?)"
 }
 test_record_stop_via_finalize() {
   local r rep
   r=$(mk_loop_repo); rep="$r/$RNAME"; : > "$r/dirty.lst"
-  rrun "$r" 'RUN_ID=r9; ensure_report_ignored; finalize 2 "early stop" preflight'
+  rrun "$r" 'RUN_ID=r9; finalize 2 "early stop" preflight'
   assert_eq "SDD-LOOP-EXIT: r9 2" "$R2_OUT" "record_stop: finalize before header, one EXIT line"
   assert_true "record_stop: nothing written before the run header" "$([ ! -e "$rep" ]; echo $?)"
-  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header; finalize 1 "max iterations reached" verify 3'
+  rrun "$r" "$HDR"' report_run_header; finalize 1 "max iterations reached" verify 3'
   assert_eq 1 "$R2_RC" "record_stop: exit code kept"
   assert_true "record_stop: stop section written" "$(grep -q '^### Stop: ' "$rep"; echo $?)"
   assert_true "record_stop: reason in report" "$(grep -qF 'max iterations reached' "$rep"; echo $?)"
@@ -813,7 +774,6 @@ test_install_traps_no_hup() {
   assert_false "no LOCK_PID variable" "$(grep -q 'LOCK_PID' "$SCRIPT"; echo $?)"
 }
 test_report_set_path
-test_ensure_report_ignored
 test_report_path_check
 test_report_write
 test_md_inline
@@ -1189,7 +1149,8 @@ mk_fake_runner() {
   mkdir -p "$dir"
   cat > "$dir/run-tests.sh" <<'STUB'
 #!/usr/bin/env bash
-cp "$1" "${FAKE_RUNNER_SAW:-/dev/null}" 2>/dev/null
+printf '%s\n' "$1" > "${FAKE_RUNNER_ARG1:-/dev/null}" 2>/dev/null
+cp "${@: -1}" "${FAKE_RUNNER_SAW:-/dev/null}" 2>/dev/null
 cat "$FAKE_RUNNER_OUT"
 exit "${FAKE_RUNNER_RC:-0}"
 STUB
@@ -1198,7 +1159,7 @@ gate() { # gate <rc> <stdout-text>
   local d="$TEST_ROOT/fake-runner"
   mk_fake_runner "$d"
   printf '%s' "$2" > "$TEST_ROOT/fake.out"
-  export FAKE_RUNNER_OUT="$TEST_ROOT/fake.out" FAKE_RUNNER_RC="$1" FAKE_RUNNER_SAW="$TEST_ROOT/fake.saw"
+  export FAKE_RUNNER_OUT="$TEST_ROOT/fake.out" FAKE_RUNNER_RC="$1" FAKE_RUNNER_SAW="$TEST_ROOT/fake.saw" FAKE_RUNNER_ARG1="$TEST_ROOT/fake.arg1"
   SDD_LOOP_SCRIPT_DIR="$d"
   TMP_DIR=$(mktemp -d "$TEST_ROOT/gtmp.XXXXXX")
   FEATURE_CMDS_FILE="$TEST_ROOT/fc.txt"; printf 'ft\n' > "$FEATURE_CMDS_FILE"
@@ -1215,6 +1176,7 @@ VERDICT: PASS
   assert_eq /x/run1 "$T_RUNDIR" "gate: run dir"
   assert_eq 'feature: ft
 full: fullcmd' "$(cat "$TEST_ROOT/fake.saw")" "gate: runner got the commands file"
+  assert_eq "--skip-full" "$(cat "$TEST_ROOT/fake.arg1")" "gate: runner told to skip the full suite"
   gate 1 'RUN: /x/run2
 VERDICT: FAIL
 | VERDICT: PASS
@@ -1644,7 +1606,6 @@ pc_env() {
   ACCEPTED_FEATURE_FILE="$TMP_DIR/accepted"
   cp "$FEATURE_CMDS_FILE" "$ACCEPTED_FEATURE_FILE"
   set_report_path "$PLAN_ABS"
-  ensure_report_ignored || return 1
   report_write "# report" || return 1
   PRE_CHILD_MANIFEST="$TMP_DIR/pre.manifest"
   write_manifest "$PRE_CHILD_MANIFEST"
@@ -1712,10 +1673,8 @@ echo new" "$PC_ACCEPTED" "postcondition: added Feature command becomes the accep
   assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: verify's git add -N allowed"
   pc_case revise "" "echo x > new.txt"
   assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: revise may change the manifest"
-  pc_case runner "" 'cp plan-VERIFY.md r.tmp && mv r.tmp plan-VERIFY.md'
+  pc_case runner "" 'cp docs/plan-VERIFY.md r.tmp && mv r.tmp docs/plan-VERIFY.md'
   assert_eq "2 report" "$PC_RC $PC_PHASE" "postcondition: report replaced -> 2"
-  pc_case runner "" ': > .git/info/exclude'
-  assert_eq "2 report" "$PC_RC $PC_PHASE" "postcondition: report no longer ignored -> 2"
   pc_case revise "" "rm docs/plan.md"
   assert_eq "2 revise" "$PC_RC $PC_PHASE" "postcondition: plan deleted -> 2 revise"
   pc_case bogus "" ":"
@@ -2069,7 +2028,7 @@ e2e_setup() {
   printf '# Plan\n\n## Test Commands\n\n- **Feature tests:** %s\n- **Full suite:** `true`\n\n## Manual verification\n\n- look at the output\n' "$feat" > "$E_REPO/$E_PLAN"
   ( cd "$E_REPO" && git add -A && git commit -q -m plan ) >/dev/null 2>&1
   E_BASE="main $(git -C "$E_REPO" rev-parse main)"
-  E_REPORT_FILE="$E_REPO/01-x-3-PLAN-VERIFY.md"
+  E_REPORT_FILE="$E_REPO/docs/01-x-4-PLAN-VERIFY.md"
 }
 # fake_out <n> <printf-%b text> [rc]: what claude call <n> prints and its exit code.
 fake_out() {
@@ -2102,7 +2061,7 @@ e2e_stop() { e2e_has "$1: stop record" "### Stop: \`$2\`"; }
 e2e_protocol() {
   local runid
   assert_eq 2 "$(printf '%s\n' "$E_OUT" | grep -c .)" "$1: stdout has exactly two lines"
-  assert_true "$1: RUN line" "$(printf '%s\n' "$E_OUT" | sed -n 1p | grep -qE "^SDD-LOOP-RUN: [^ ]+ .*01-x-3-PLAN-VERIFY\.md$"; echo $?)"
+  assert_true "$1: RUN line" "$(printf '%s\n' "$E_OUT" | sed -n 1p | grep -qE "^SDD-LOOP-RUN: [^ ]+ .*docs/01-x-4-PLAN-VERIFY\.md$"; echo $?)"
   runid=$(printf '%s\n' "$E_OUT" | sed -n 1p | cut -d' ' -f2)
   assert_eq "SDD-LOOP-EXIT: $runid $E_RC" "$(printf '%s\n' "$E_OUT" | sed -n 2p)" "$1: EXIT line"
   e2e_has "$1: run section" "## Run $runid"
@@ -2211,31 +2170,100 @@ test_e2e_no_progress() {
   e2e_stop "e2e no progress" "no progress"
 }
 
+# A Feature test failing after revise does not stop the loop: it becomes a blocking issue of the
+# next iteration and revise gets it (--tests <n> <details file>).
 test_e2e_tests_fail_after_revise() {
+  local addtest
+  addtest="sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`test -f ok.flag\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  # fixed by the second revise
   e2e_setup
+  addtest="sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`test -f ok.flag\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
   fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
-  fake_hook 2 "sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`false\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_hook 2 "$addtest"
   fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  fake_hook 4 'touch ok.flag'
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 FIXED the test passes again\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 5 "$(v_pass)"
   e2e_run
-  assert_eq 1 "$E_RC" "e2e tests fail after revise: exit 1"
-  assert_eq 2 "$E_CALLS" "e2e tests fail after revise: no further verify"
-  e2e_stop "e2e tests fail after revise" "tests failing after revise"
-  e2e_has "e2e tests fail after revise: unverified note" "changes since revise 1 started are unverified"
+  assert_eq 0 "$E_RC" "e2e tests fail after revise: loop goes on and succeeds"
+  assert_eq 5 "$E_CALLS" "e2e tests fail after revise: verify, revise, verify, revise, verify"
+  assert_true "e2e tests fail after revise: revise gets the failure" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 4p | grep -qE -- "/sdd:revise --loop --tests 1 '[^']*testfail\.1'\$"; echo $?)"
   e2e_has "e2e tests fail after revise: runner verdict" "VERDICT: FAIL"
+  e2e_has "e2e tests fail after revise: failed command ids" "failed commands: A2"
+  e2e_has "e2e tests fail after revise: issue in the next iteration" "tests-A2"
+  # the failure stays: same failing commands after the fix attempt -> repetition stop
+  e2e_setup
+  addtest="sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`test -f ok.flag\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "$addtest"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  fake_hook 4 'echo x >> y.txt'
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 FIXED tried\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 5 "$(v_pass)"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e tests keep failing: exit 1"
+  assert_eq 5 "$E_CALLS" "e2e tests keep failing: stops at the second verify after the attempt"
+  e2e_stop "e2e tests keep failing" "suspected repetition (same blocking keys as iteration 2)"
+  # revise says the failure is not real: developer decision
+  e2e_setup
+  addtest="sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`test -f ok.flag\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "$addtest"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 NOT_REAL flaky and unrelated to the change\nSDD-LOOP-REVISED: 0 1 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e tests failure not real: exit 1"
+  e2e_stop "e2e tests failure not real" "no confirmed defects"
+  e2e_has "e2e tests failure not real: reason kept" "flaky and unrelated to the change"
+  # max iterations with a pending failure: stops, report names it
+  e2e_setup
+  addtest="sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`test -f ok.flag\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_hook 2 "$addtest"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  e2e_run --max 2
+  assert_eq 1 "$E_RC" "e2e tests fail, max reached: exit 1"
+  e2e_stop "e2e tests fail, max reached" "max iterations"
+  e2e_has "e2e tests fail, max reached: failure listed as blocking" "tests-A2"
 }
 
+# The final gate failing (verify found nothing) goes to revise instead of stopping.
 test_e2e_final_gate_fail() {
-  e2e_setup '`false`'
+  e2e_setup '`test -f ok.flag`'
+  fake_out 1 "$(v_pass)"
+  fake_hook 2 'touch ok.flag'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED the failing test passes\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e gate fail: revise repairs it, exit 0"
+  assert_eq 3 "$E_CALLS" "e2e gate fail: verify, revise, verify"
+  assert_true "e2e gate fail: revise gets the failure" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 2p | grep -qE -- "/sdd:revise --loop --tests 1 '[^']*testfail\.1'\$"; echo $?)"
+  e2e_has "e2e gate fail: decision recorded" "final test gate failed: revise"
+  # REVISE with P3 only also goes to the gate; the failure gets the next ordinal
+  e2e_setup '`test -f ok.flag`'
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P3 src/a.sh nit')"
+  fake_hook 2 'touch ok.flag'
+  fake_out 2 'SDD-LOOP-DISPOSITION: 2 FIXED the failing test passes\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 3 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e gate fail (P3 only): exit 0"
+  assert_true "e2e gate fail (P3 only): failure is issue 2" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 2p | grep -qE -- "/sdd:revise --loop --tests 2 '"; echo $?)"
+  # the gate runs Feature tests only: a failing full suite never reaches the loop
+  e2e_setup
+  printf '# Plan\n\n## Test Commands\n\n- **Feature tests:** `true`\n- **Full suite:** `false`\n\n## Manual verification\n\n- look\n' > "$E_REPO/$E_PLAN"
+  ( cd "$E_REPO" && git add -A && git commit -q -m plan2 ) >/dev/null 2>&1
   fake_out 1 "$(v_pass)"
   e2e_run
-  assert_eq 1 "$E_RC" "e2e gate fail: exit 1"
-  e2e_stop "e2e gate fail" "verify found no blocking issues but tests fail"
-  # REVISE with P3 only also goes to the gate
-  e2e_setup '`false`'
-  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P3 src/a.sh nit')"
-  e2e_run
-  assert_eq 1 "$E_RC" "e2e gate fail (P3 only): exit 1"
-  assert_eq 1 "$E_CALLS" "e2e gate fail (P3 only): no revise"
+  assert_eq 0 "$E_RC" "e2e full suite not run: exit 0 despite a failing Full suite"
+  e2e_has "e2e full suite not run: report says so" "full suite is left to sdd:finalize"
+  e2e_has "e2e full suite not run: phase B skipped" "VERDICT: PASS"
 }
 
 test_e2e_tests_modify_repo() {
@@ -2352,7 +2380,7 @@ test_e2e_preflight_failure_no_run_line() {
 test_finalize_stop_record_failure() {
   local r
   r=$(mk_loop_repo); : > "$r/dirty.lst"
-  rrun "$r" "$HDR"' ensure_report_ignored; report_run_header; cp "$REPORT_PATH" n.tmp; mv n.tmp "$REPORT_PATH"; finalize 1 "max iterations" verify'
+  rrun "$r" "$HDR"' report_run_header; cp "$REPORT_PATH" n.tmp; mv n.tmp "$REPORT_PATH"; finalize 1 "max iterations" verify'
   assert_eq 2 "$R2_RC" "finalize: stop-record write failure -> exit 2"
   assert_eq "SDD-LOOP-EXIT: r1 2" "$R2_OUT" "finalize: stop-record write failure -> EXIT 2"
 }
@@ -2577,7 +2605,7 @@ il_e2e_setup() {
   printf '%s' "${1-$LOG_ORIG}" > "$E_REPO/docs/01-x-1-ISSUE-2-LOG.md"
   ( cd "$E_REPO" && git add -A && git commit -q -m issue ) >/dev/null 2>&1
   E_PLAN=docs/01-x-3-PLAN-2.md
-  E_REPORT_FILE="$E_REPO/01-x-3-PLAN-2-VERIFY.md"
+  E_REPORT_FILE="$E_REPO/docs/01-x-4-PLAN-2-VERIFY.md"
   E_LOGFILE="$E_REPO/docs/01-x-1-ISSUE-2-LOG.md"
   E_BASE="main $(git -C "$E_REPO" rev-parse main)"
   cp "$E_LOGFILE" "$E_FAKE/log.orig"
@@ -2626,25 +2654,25 @@ test_e2e_issue_log_discrepancies() {
   assert_eq 1 "$E_RC" "e2e log dismissed: exit 1"
   e2e_log_has "e2e log dismissed: label" "dismissed by investigation, pending developer decision"
   e2e_log_has "e2e log dismissed: reason" "works as designed"
-  # failed test gate with a real results file
-  il_e2e_setup "$LOG_ORIG" '`true`, `false`'
+  # failed test gate: revise says the failure is not real -> stop, the log names it
+  il_e2e_setup "$LOG_ORIG" '`test -f ok.flag`'
   fake_out 1 "$(v_pass)"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 NOT_REAL flaky\nSDD-LOOP-REVISED: 0 1 1\n'
   e2e_run
   assert_eq 1 "$E_RC" "e2e log gate fail: exit 1"
   e2e_log_has "e2e log gate fail: status" "Discrepancies remain"
-  e2e_log_has "e2e log gate fail: reason" "verify found no blocking issues but tests fail"
-  e2e_log_has "e2e log gate fail: failed command bullet" 'Failed test command (exit 1): `false`'
-  assert_true "e2e log gate fail: run dir path is a real run dir" "$([ -f "$(sed -n 's/.*(run dir: \(.*\))$/\1/p' "$E_LOGFILE" | head -n 1)/results" ]; echo $?)"
-  assert_false "e2e log gate fail: no unavailable note" "$(grep -q 'unavailable' "$E_LOGFILE"; echo $?)"
-  # tests failing after revise: unverified note
+  e2e_log_has "e2e log gate fail: reason" "no confirmed defects"
+  e2e_log_has "e2e log gate fail: dismissed failure" "Feature tests failing"
+  # tests failing after revise, max reached: the failure is a blocking issue in the log
   il_e2e_setup
   fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
   fake_hook 2 "sed 's/^- \\*\\*Feature tests:\\*\\* .*/- **Feature tests:** \`true\`, \`false\`/' $E_PLAN > p.tmp && mv p.tmp $E_PLAN"
   fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
-  e2e_run
+  fake_out 3 "$(v_pass)"
+  e2e_run --max 2
   assert_eq 1 "$E_RC" "e2e log after revise: exit 1"
-  e2e_log_has "e2e log after revise: reason" "tests failing after revise"
-  e2e_log_has "e2e log after revise: unverified note" "unverified"
+  e2e_log_has "e2e log after revise: reason" "max iterations"
+  e2e_log_has "e2e log after revise: failing tests listed" "tests-A2"
 }
 
 test_e2e_issue_log_untouched_cases() {
@@ -2745,7 +2773,7 @@ test_cleanup_removes_issue_log_tmp() {
 test_finalize_record_failure_after_commit() {
   local r log
   r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/dirty.lst"
-  rrun "$r" "$HDR $IL_VARS"' ensure_report_ignored; report_run_header; cp "$REPORT_PATH" n.tmp; mv n.tmp "$REPORT_PATH"; finalize 0 "done" tests'
+  rrun "$r" "$HDR $IL_VARS"' report_run_header; cp "$REPORT_PATH" n.tmp; mv n.tmp "$REPORT_PATH"; finalize 0 "done" tests'
   assert_eq 2 "$R2_RC" "finalize: record failure after commit -> exit 2"
   assert_eq "SDD-LOOP-EXIT: r1 2" "$R2_OUT" "finalize: record failure after commit -> EXIT 2"
   assert_true "finalize: log already updated" "$(grep -qx 'Verified' "$log"; echo $?)"
@@ -2755,7 +2783,7 @@ test_finalize_record_failure_after_commit() {
 test_finalize_interrupt_after_commit() {
   local r log
   r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/dirty.lst"
-  rrun "$r" "$HDR $IL_VARS"' ensure_report_ignored; report_run_header; RUN_ID=r1; install_traps
+  rrun "$r" "$HDR $IL_VARS"' report_run_header; RUN_ID=r1; install_traps
     eval "_orig_$(declare -f update_issue_log)"
     update_issue_log() { _orig_update_issue_log "$@"; local rc=$?; finalize 143 "terminated (TERM)" tests; return $rc; }
     finalize 0 "done" tests'
@@ -2771,7 +2799,7 @@ test_issue_log_signal_before_commit_keeps_log() {
   local r log
   r=$(il_repo); log="$r/docs/01-x-1-ISSUE-2-LOG.md"; : > "$r/dirty.lst"
   cp "$log" "$r/orig"
-  rrun "$r" "$HDR $IL_VARS"' ensure_report_ignored; report_run_header; RUN_ID=r1; install_traps
+  rrun "$r" "$HDR $IL_VARS"' report_run_header; RUN_ID=r1; install_traps
     chmod() { finalize 143 "terminated (TERM)" tests; command chmod "$@"; }
     finalize 0 "done" tests'
   assert_eq 143 "$R2_RC" "finalize: interrupt before commit -> 143"
@@ -3010,7 +3038,7 @@ test_signal_before_run_line() {
     r=$E_REPO; lock="$r/.git/sdd-verify-revise-loop.lock"
     tmpf="$TEST_ROOT/pre-run.tmpdir"; rm -f "$tmpf"
     drive "$r" 'PATH="'"$E_BIN"':$PATH"
-      ensure_report_ignored() { echo "$TMP_DIR" > "'"$tmpf"'"; kill -'"$sig"' $$; sleep 1; return 0; }
+      report_path_check() { echo "$TMP_DIR" > "'"$tmpf"'"; kill -'"$sig"' $$; sleep 1; return 0; }
       main "'"$E_PLAN"'"'
     assert_eq "$code" "$D_RC" "pre-RUN $sig: exit $code"
     assert_eq "" "$D_OUT" "pre-RUN $sig: stdout empty (no EXIT without RUN)"
@@ -3114,14 +3142,6 @@ test_unverified_paths_post_revise_tests() {
   assert_true "unverified refresh a: nonzero exit" "$([ "$E_RC" != 0 ]; echo $?)"
   e2e_has_path "unverified refresh a: revise path listed" "one.txt"
   e2e_has_path "unverified refresh a: post-revise tests path listed" "two.txt"
-  # same for the issue log
-  il_e2e_setup "$LOG_ORIG" '`echo t > two.txt; false`'
-  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
-  fake_hook 2 'echo r > one.txt'
-  fake_out 2 'SDD-LOOP-DISPOSITION: 1 FIXED done\nSDD-LOOP-REVISED: 1 0 1\n'
-  e2e_run
-  e2e_log_has "unverified refresh a log: revise path" "Unverified changed path: \`one.txt\`"
-  e2e_log_has "unverified refresh a log: tests path" "Unverified changed path: \`two.txt\`"
 }
 
 test_unverified_paths_next_verify() {
@@ -3459,40 +3479,46 @@ test_relative_tmpdir() {
 }
 test_relative_tmpdir
 
-# R26: a rejected report destination must not leave an exclude rule behind.
-test_report_rejected_no_exclude() {
-  local ex before name label setup
-  name=01-x-3-PLAN-VERIFY.md
-  for label in dir symlink tracked; do
+# The report is a normal file next to the plan: not ignored, no exclude rule, reused by later runs.
+test_report_location() {
+  local ex name label
+  name=docs/01-x-4-PLAN-VERIFY.md
+  e2e_setup
+  ex="$E_REPO/.git/info/exclude"
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "report location: exit 0"
+  assert_true "report location: file in docs/, next file-id" "$([ -f "$E_REPO/$name" ]; echo $?)"
+  assert_false "report location: not ignored by git" "$(git -C "$E_REPO" check-ignore -q -- "$name"; echo $?)"
+  assert_eq 0 "$(grep -cF "VERIFY" "$ex")" "report location: no exclude rule written"
+  assert_eq 1 "$(git -C "$E_REPO" status --porcelain | grep -cF "$name")" "report location: shows up in git status"
+  # a second run on the same plan appends to the same report
+  fake_out 2 "$(v_pass)"
+  e2e_run
+  assert_eq 2 "$(grep -c '^## Run ' "$E_REPO/$name")" "report location: second run appended to the same report"
+  assert_eq 1 "$(ls "$E_REPO"/docs/01-x-*-PLAN-VERIFY.md | wc -l | tr -d ' ')" "report location: still one report file"
+  # tracked report: appended too
+  e2e_setup
+  printf '# old\n\n## Run old\n\n- Plan: `docs/01-x-3-PLAN.md`\n' > "$E_REPO/$name"
+  ( cd "$E_REPO" && git add "$name" && git commit -q -m tracked ) >/dev/null 2>&1
+  fake_out 1 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "report location (tracked): exit 0"
+  assert_eq 2 "$(grep -c '^## Run ' "$E_REPO/$name")" "report location (tracked): appended"
+  # a symlink or directory at the chosen name is never written through: the name is skipped
+  for label in dir symlink; do
     e2e_setup
-    ex="$E_REPO/.git/info/exclude"
     case "$label" in
-      dir) mkdir "$E_REPO/$name"; printf 'x\n' > "$E_REPO/$name/f" ;;
-      symlink) ln -s docs "$E_REPO/$name" ;;
-      tracked) printf 'old\n' > "$E_REPO/$name"
-        ( cd "$E_REPO" && git add -f "$name" && git commit -q -m tracked ) >/dev/null 2>&1 ;;
+      dir) mkdir "$E_REPO/$name" ;;
+      symlink) ln -s ../README "$E_REPO/$name" ;;
     esac
-    before=$(cksum < "$ex")
+    fake_out 1 "$(v_pass)"
     e2e_run
-    assert_eq 2 "$E_RC" "rejected report ($label): exit 2"
-    assert_eq "" "$E_OUT" "rejected report ($label): nothing on stdout"
-    assert_true "rejected report ($label): reason on stderr" "$([ -n "$E_ERR" ]; echo $?)"
-    assert_eq "$before" "$(cksum < "$ex")" "rejected report ($label): info/exclude unchanged"
-    assert_eq 0 "$(grep -cF "$name" "$ex")" "rejected report ($label): no rule for the report"
-    if [ "$label" = dir ]; then
-      assert_eq 1 "$(git -C "$E_REPO" status --porcelain -uall | grep -cF "$name/f")" "rejected report (dir): git status still lists the directory"
-    fi
-  done
-  # normal cases still get the exclusion
-  for label in missing regular; do
-    e2e_setup
-    [ "$label" = regular ] && printf 'old\n' > "$E_REPO/$name"
-    e2e_run
-    assert_eq 1 "$(grep -cxF "/$name" "$E_REPO/.git/info/exclude")" "accepted report ($label): rule added once"
-    assert_true "accepted report ($label): ignored" "$(git -C "$E_REPO" check-ignore -q -- "$name"; echo $?)"
+    assert_eq 0 "$E_RC" "report location ($label in the way): exit 0"
+    assert_true "report location ($label in the way): next id used" "$([ -f "$E_REPO/docs/01-x-5-PLAN-VERIFY.md" ]; echo $?)"
   done
 }
-test_report_rejected_no_exclude
+test_report_location
 
 # R31: after each child call the plan must still resolve canonically to the path accepted
 # at preflight (no symlink swap, no parent-directory symlink that moves it).
