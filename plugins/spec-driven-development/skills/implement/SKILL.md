@@ -111,6 +111,7 @@ Instructions:
 - You (this subagent) ARE the controller of `superpowers:subagent-driven-development`, so you MUST dispatch its per-task implementer and reviewer subagents (and the final whole-branch reviewer) with the `Agent` tool; the restriction above applies only to those workers, not to you. If you do not have the `Agent` tool, STOP before implementing anything and report that to the dispatcher — never fall back to implementing the tasks inline yourself. In your final report, state how many implementer and reviewer subagents you dispatched.
 - Before every use of the `Edit` tool on an existing file — even one you believe a prior task already created — use the `Read` tool on it first, in this subagent's own context; using `Write` to create a genuinely new file needs no prior Read. If `Edit` or `Write` fails, `Read` the file (or confirm it doesn't exist) and retry the same tool — never fall back to a raw shell command (e.g. `sed`, `cat >`) to force the change through.
 - Do NOT modify tests to make them pass — fix the implementation instead.
+- Never edit the feature's `SPEC.md` (any `docs/*-SPEC.md`): it is the contract, and changing it is not your call. If the plan and the spec seem to conflict, or the spec looks impossible, contradictory, or silent on a case you had to decide, implement the closest faithful reading, and report it in one line as `SPEC-DIVERGENCE: <what, why>` so the dispatcher can raise it with the user.
 - Commit after every completed task (a normal commit with a short message naming the task), before starting the next one. The dispatching agent cannot see inside your work, so commits are the only way it can tell you are progressing rather than stuck — and if you are ever restarted, committed tasks are skipped instead of redone. Also begin each task by checking `git log` to see which tasks are already committed, and resume after them.
 - For framework-specific patterns (React hooks, routing, auth, database ORM, etc.), verify against official documentation before implementing.
 - Run only the tests of this feature while implementing — each task's own test commands from the plan. Do NOT run the project's full test suite: it is slow, and a separate verification step runs it once after you finish. Running it here would repeat that cost without adding a signal the feature tests don't already give.
@@ -125,11 +126,32 @@ Apply the **Subagent Timeout & Escalation** rules above to this dispatch; when r
 
 ### Step 3 — Spec divergence check
 
+The spec is the contract, so the default answer to any mismatch between it and the code is to fix the code. A spec edited to match whatever got built stops being a contract; a spec left wrong confuses whoever reads it in six months. This step keeps both from happening silently.
+
 After the implementation subagent completes, locate the feature's `SPEC.md`: search with the glob `docs/<feature-id>-<idea-slug>-*-SPEC.md` (same `<feature-id>` and `<idea-slug>` as the plan read in Step 1). If more than one result comes back, use the one with the highest file-id. Read that file and run `git diff` to compare the current working tree against the spec. Read only what's needed to spot divergences — skim `git diff` for changed sections rather than re-reading the entire spec and full diff verbatim into your response.
 
-For each divergence (architectural decision changed, scope adjusted, data model differs from what the spec describes), propose a concrete edit to the `SPEC.md` file found above, at its exact existing path — do not assign it a new file-id. Present proposed edits per the batching rule in **Output and Context Rules**, and wait for approval or rejection before continuing.
+**3a — Guard the spec file.** Run `git status --porcelain -- <spec path>` and `git log --oneline <base>..HEAD -- <spec path>` (base = the branch point the plan work started from). If the spec was modified by the implementation (uncommitted or committed), that edit was unauthorized: restore the spec to its pre-implementation content (`git checkout <base> -- <spec path>`, then commit that restoration) and treat each change it contained as a divergence to classify in 3b. Do the same for any `SPEC-DIVERGENCE:` lines in the subagent's report.
 
-Only after the user has reviewed all proposed spec edits (or confirmed there are none), proceed to Step 4's test run.
+**3b — Classify each divergence.** Start from the assumption that the code is wrong. A divergence is a spec problem only when you can name the **new fact** that invalidated the spec's decision and show that the spec itself, not the code, is at fault. Exactly three situations qualify:
+
+1. **Impossible or contradictory spec** — two requirements that cannot both hold, or a false assumption about an external API or library (e.g. how a client library actually behaves). The implementation learned something the spec did not know.
+2. **A better solution, chosen deliberately** — the decision was conscious and has a stated reason, and leaving the spec as is would mislead future readers.
+3. **Unspecified case** — the spec is silent on an edge case and the implementation had to choose. Here the spec is completed, not corrected.
+
+Everything else — a shortcut taken for convenience, a mistake, a misread requirement, "it was easier this way" — is a **code defect**. Do not propose a spec edit for it. Fix the code: dispatch a fix subagent following the same rules as Step 2 (clean context, Feature tests only, the spec path and the exact requirement to honor in the prompt), then re-run this step's comparison. If you are unsure which side is wrong, treat it as a code defect until you can name the new fact.
+
+**3c — Ask for approval before touching the spec.** For divergences that qualify under 1–3, propose the edit but do not write it. The decision belongs to the user; you propose and show the reasoning. For each one present, in this order:
+
+- **Which case** (1, 2 or 3) and the **new fact** that triggered it.
+- **What would change** in the spec: the exact section and the before/after text.
+- **Why** the spec, not the code, should change.
+- **What we gain** (e.g. spec matches reality, the contradiction goes away).
+- **What we lose** (e.g. the original requirement is dropped, other docs or plans that cite it become stale, behavior now differs from what stakeholders last reviewed).
+- The alternative: what fixing the code instead would look like.
+
+Present these per the batching rule in **Output and Context Rules** and wait for an explicit approval or rejection of each. Apply only approved edits, at the spec's exact existing path — do not assign it a new file-id. A rejected proposal becomes a code fix, as in 3b. Silence or a general "ok, continue" is not approval of a specific spec edit; ask again.
+
+Only after every divergence is resolved (code fixed, spec edit approved and applied, or confirmed none) proceed to Step 4's test run.
 
 ### Step 4 — Run the test script
 
@@ -274,5 +296,6 @@ If the plan is a plain `docs/<feature-id>-<idea-slug>-<file-id>-PLAN.md` (SPEC- 
 - Do NOT run implementation inline — always dispatch to subagents via the Agent tool, except for the second-stall inline takeover of the implementation subagent defined in **Subagent Timeout & Escalation**. A fix subagent is never taken over inline.
 - Run the test commands only through `run-tests.sh` (Step 4), and never read raw test output inline — no exceptions.
 - Do NOT modify tests to make them pass — fix the implementation instead.
+- Never edit the `SPEC.md` without the user's explicit approval of that specific edit (Step 3c), and no implementation or fix subagent edits it at all. Default to fixing the code.
 - The full suite (Phase B) is run only by `run-tests.sh` in Step 4 — never by the implementation or fix subagents, which run only Feature tests.
 - Do NOT offer to merge, create a PR, or clean up branches/worktrees — that belongs in `/verify`, after the implementation has been validated.
