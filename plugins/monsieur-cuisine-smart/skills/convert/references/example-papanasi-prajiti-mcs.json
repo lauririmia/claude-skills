@@ -65,7 +65,7 @@
       "type": "scale",
       "title": "Adăugare brânză de vaci",
       "grams": 500,
-      "instructions": "Adaugă în vas brânza dulce de vaci grasă, foarte bine scursă."
+      "instructions": "Adaugă în vas 500g brânză dulce de vaci grasă, foarte bine scursă."
     },
     {
       "type": "text",
@@ -76,7 +76,7 @@
       "type": "scale",
       "title": "Adăugare zahăr vanilat",
       "grams": 30,
-      "instructions": "Adaugă zahărul vanilat în vas."
+      "instructions": "Adaugă 30g zahăr vanilat în vas."
     },
     {
       "type": "manual",
@@ -90,7 +90,7 @@
       "type": "scale",
       "title": "Adăugare făină",
       "grams": 300,
-      "instructions": "Adaugă făina în vas."
+      "instructions": "Adaugă 300g făină în vas."
     },
     {
       "type": "dough_soft",

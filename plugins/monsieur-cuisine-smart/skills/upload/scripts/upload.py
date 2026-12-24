@@ -413,7 +413,19 @@ def check_image(page, rid):
         log("!! Imagine: înregistrată, dar nu se încarcă aici (probabil certificatul CDN): verific-o pe alt dispozitiv.")
 
 
-def finalize_private(page, rid):
+def is_private(page, rid, checks=3):
+    """Open the preview and look for the "Privat" label; the site can be slow to show it."""
+    preview(page, rid)
+    label = page.locator("button", has_text=re.compile(r"^\s*privat\s*$", re.I))
+    for n in range(checks):
+        if label.count():
+            return True
+        if n + 1 < checks:
+            page.wait_for_timeout(4000)
+    return False
+
+
+def click_private(page, rid):
     # The author's buttons (Editor / Salvare proiect / Completare rețetă) show only when the preview is
     # opened from the editor, not when its URL is loaded directly.
     page.goto(f"https://www.monsieur-cuisine.com/ro/creare-reteta?devices=mc-smart&recipe-id={rid}")
@@ -427,9 +439,20 @@ def finalize_private(page, rid):
     page.wait_for_timeout(800)
     page.locator("button", has_text=re.compile(r"confirmare și salvare", re.I)).click()
     page.wait_for_timeout(5000)  # the toast is short-lived; verify the state on the preview instead
-    preview(page, rid)
-    if not page.locator("button", has_text=re.compile(r"^\s*privat\s*$", re.I)).count():
-        sys.exit("Nu pot confirma starea „Privat” pe previzualizare: verifică „Rețetele mele”.")
+
+
+def finalize_private(page, rid, attempts=2):
+    """Make the saved project private. Retrying is safe: it works on the same recipe-id, never a new one."""
+    for n in range(attempts):
+        try:
+            click_private(page, rid)
+        except Exception as e:  # noqa: BLE001 - e.g. no buttons left because the first try did work
+            log("!! Finalizarea privată a eșuat la un pas:", str(e).splitlines()[0])
+        if is_private(page, rid):
+            return
+        if n + 1 < attempts:
+            log("Starea „Privat” nu apare încă; reîncerc pe același proiect", rid)
+    sys.exit(f"Nu pot confirma starea „Privat” pe previzualizare (recipe-id {rid}): verifică „Rețetele mele”.")
 
 
 def main():
