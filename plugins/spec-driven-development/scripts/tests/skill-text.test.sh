@@ -81,6 +81,15 @@ test_implement_fix_stall_asks_user() {
   assert_true "implement: second-stalled fix subagent is never taken over inline" $?
 }
 
+test_implement_spec_protected() {
+  grep -qF -- "new fact" "$IMPLEMENT"
+  assert_true "implement: spec change requires naming the new fact" $?
+  grep -qF -- "What we gain" "$IMPLEMENT" && grep -qF -- "What we lose" "$IMPLEMENT"
+  assert_true "implement: spec-change approval lists gain and loss" $?
+  grep -qF -- "Never edit the feature's \`SPEC.md\`" "$IMPLEMENT"
+  assert_true "implement: subagent is forbidden from editing the spec" $?
+}
+
 test_plan_override_9() {
   local block
   # OVERRIDE 9 runs from its heading line up to the "Follow every other"
@@ -159,6 +168,7 @@ test_revise_legacy_plan_gets_test_commands
 test_revise_persists_resolved_test_commands
 test_plan_override_9
 test_implement_fix_stall_asks_user
+test_implement_spec_protected
 test_verification_nonzero_success_not_copied
 test_verify_loop_mode
 test_revise_loop_mode
