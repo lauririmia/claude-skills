@@ -1638,7 +1638,10 @@ check_postconditions() {
     fi
     if [ -n "$missing" ]; then
       rm -f "$nf"
-      _vrl_pc_fail commands "revise removed or replaced an accepted Feature command"; return 2
+      # Name the accepted command(s) no longer present, one line, capped, so the
+      # stop reason says what changed (a segment edited in place shows up here).
+      missing=$(printf '%s\n' "$missing" | tr '\n' '|' | sed 's/|$//; s/|/ | /g' | cut -c1-300)
+      _vrl_pc_fail commands "revise removed or replaced an accepted Feature command (missing: $missing); add new commands as separate backtick segments and never edit an existing one"; return 2
     fi
   elif [ "$(LC_ALL=C sort -u "$nf")" != "$(LC_ALL=C sort -u "$ACCEPTED_FEATURE_FILE" 2>/dev/null)" ]; then
     rm -f "$nf"

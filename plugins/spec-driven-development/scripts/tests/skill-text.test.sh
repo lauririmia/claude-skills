@@ -64,6 +64,15 @@ test_revise_legacy_plan_gets_test_commands() {
   assert_true "revise fix subagent reports its regression command" $?
 }
 
+test_revise_feature_segment_contract() {
+  grep -n "new backtick segment" "$REVISE" > /dev/null
+  assert_true "revise adds a regression command as a new backtick segment" $?
+  grep -n "Never edit, extend or reorder an existing segment" "$REVISE" > /dev/null
+  assert_true "revise never edits or extends an existing Feature segment" $?
+  grep -n 'glue the new command onto it with `&&`' "$REVISE" > /dev/null
+  assert_true "revise forbids gluing a command onto a segment with &&" $?
+}
+
 test_revise_persists_resolved_test_commands() {
   grep -n "TO CONFIRM.*resolved in Step 1" "$REVISE" > /dev/null
   assert_true "revise writes Step 1's resolved value over a TO CONFIRM entry in Step 2c.1" $?
@@ -166,6 +175,7 @@ test_loop_skill "$REVISE" "revise/SKILL.md"
 test_revise_rereads_test_commands
 test_revise_legacy_plan_gets_test_commands
 test_revise_persists_resolved_test_commands
+test_revise_feature_segment_contract
 test_plan_override_9
 test_implement_fix_stall_asks_user
 test_implement_spec_protected

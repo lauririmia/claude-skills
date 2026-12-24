@@ -1661,11 +1661,13 @@ pc_case() {
     eval "$3" >/dev/null 2>&1
     check_postconditions "$1" 2>/dev/null
     printf '%s %s' "$?" "${POST_PHASE:--}" > "$TEST_ROOT/pcres"
+    printf '%s' "$POST_REASON" > "$TEST_ROOT/pcreason"
     cat "$ACCEPTED_FEATURE_FILE" > "$TEST_ROOT/pcacc" 2>/dev/null
   )
   PC_RC=$(cut -d' ' -f1 "$TEST_ROOT/pcres")
   PC_PHASE=$(cut -d' ' -f2 "$TEST_ROOT/pcres")
   PC_ACCEPTED=$(cat "$TEST_ROOT/pcacc" 2>/dev/null)
+  PC_REASON=$(cat "$TEST_ROOT/pcreason" 2>/dev/null)
 }
 TWO_FEATURES='printf "# Plan\n\n## Test Commands\n\n- **Feature tests:** \`true\`, \`echo a\`\n- **Full suite:** \`true\`\n" > docs/plan.md; git commit -q -am two'
 test_postconditions() {
@@ -1692,6 +1694,10 @@ test_postconditions() {
   assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature command removed after revise -> 2"
   pc_case revise "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`false\`/' docs/plan.md > p && mv p docs/plan.md"
   assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature command replaced after revise -> 2"
+  case "$PC_REASON" in *"(missing: true)"*) assert_eq ok ok "postcondition: stop reason names the missing command";; *) assert_eq "reason with (missing: true)" "$PC_REASON" "postcondition: stop reason names the missing command";; esac
+  pc_case revise "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`true \\&\\& echo new\`/' docs/plan.md > p && mv p docs/plan.md"
+  assert_eq "2 commands" "$PC_RC $PC_PHASE" "postcondition: Feature command extended with && after revise -> 2"
+  case "$PC_REASON" in *"(missing: true)"*"separate backtick segments"*) assert_eq ok ok "postcondition: && extension reason names missing command and the fix";; *) assert_eq "reason" "$PC_REASON" "postcondition: && extension reason names missing command and the fix";; esac
   pc_case revise "" "sed 's/^- \*\*Feature tests:\*\* .*/- **Feature tests:** \`true\`, \`echo new\`/' docs/plan.md > p && mv p docs/plan.md"
   assert_eq "0 -" "$PC_RC $PC_PHASE" "postcondition: Feature command added after revise allowed"
   assert_eq "true
