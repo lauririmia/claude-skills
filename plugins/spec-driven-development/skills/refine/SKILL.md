@@ -54,7 +54,7 @@ Then wait at most 120 s, polling the task output file, for the `SDD-LOOP-RUN: <r
 
 ## Step 4 — On the completion notification
 
-Read only the `## Run <run-id>` section of the report whose run id matches the one from `SDD-LOOP-RUN:`; ignore other runs' sections. Give a 3–5 line summary: stop reason, iterations, remaining issues (marked unverified where the report says so), manual checks, and the exit code from the `SDD-LOOP-EXIT: <run-id> <code>` line.
+Read only the `## Run <run-id>` section of the report whose run id matches the one from `SDD-LOOP-RUN:`; ignore other runs' sections. Give a 3–5 line summary: stop reason, iterations, remaining issues (marked unverified where the report says so), issues dismissed by investigation with their reasons (a `PASS with dismissed issues` result must be reported as such, not as a clean pass), manual checks, and the exit code from the `SDD-LOOP-EXIT: <run-id> <code>` line.
 
 - If that section is missing or has no stop record, summarize only the `SDD-LOOP-EXIT:` code and the task's stderr. Do not infer an outcome.
 - If the task ended with no `SDD-LOOP-EXIT:` line, report an abnormal termination (for example `SIGKILL`) with the task's observed status, and mention that a lock may be left behind that must be removed manually.

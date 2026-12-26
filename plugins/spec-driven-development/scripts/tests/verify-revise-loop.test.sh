@@ -2183,17 +2183,86 @@ test_e2e_repetition() {
   e2e_stop "e2e oscillation" "suspected repetition (same blocking findings as iteration 1)"
 }
 
-test_e2e_no_confirmed_defects() {
+# All blocking issues NOT_REAL: one more verify gets the dismissed list (second opinion).
+NR1='SDD-LOOP-DISPOSITION: 1 NOT_REAL works as designed\nSDD-LOOP-REVISED: 0 1 1\n'
+BUG1='SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug'
+
+test_e2e_second_opinion_pass() {
+  local cmd3
   e2e_setup
-  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug\nSDD-LOOP-ISSUE: 2 DOD tests-pass dod item')"
+  fake_out 1 "$(v_revise "$BUG1"'\nSDD-LOOP-ISSUE: 2 DOD tests-pass dod item')"
   fake_out 2 'SDD-LOOP-DISPOSITION: 1 NOT_REAL works as designed\nSDD-LOOP-DISPOSITION: 2 NOT_REAL already covered\nSDD-LOOP-REVISED: 0 2 2\n'
+  fake_hook 3 "cat \"\$(printf '%s\\n' \"\$(tail -n 1 \"\$SDD_LOOP_FAKE_LOG\")\" | sed \"s/.*--dismissed '\\(.*\\)'\$/\\1/\")\" > \"\$SDD_LOOP_FAKE_DIR/dismissed.seen\""
+  fake_out 3 "$(v_pass)"
   e2e_run
-  assert_eq 1 "$E_RC" "e2e not real: exit 1"
-  e2e_stop "e2e not real" "no confirmed defects"
-  e2e_has "e2e not real: label" "dismissed by investigation, pending developer decision"
-  e2e_has "e2e not real: reason 1" "works as designed"
-  e2e_has "e2e not real: reason 2" "already covered"
-  e2e_protocol "e2e not real"
+  assert_eq 0 "$E_RC" "e2e second opinion: exit 0"
+  assert_eq 3 "$E_CALLS" "e2e second opinion: verify, revise, verify"
+  cmd3=$(printf '%s\n' "$E_LOG" | sed -n 3p)
+  assert_true "e2e second opinion: verify gets the dismissed list" \
+    "$(printf '%s\n' "$cmd3" | grep -qE -- "/sdd:verify $E_PLAN --loop --dismissed '[^']*dismissed\.lst'\$"; echo $?)"
+  assert_true "e2e second opinion: list content" \
+    "$(grep -qF 'P1 src/a.sh a bug: works as designed' "$E_FAKE/dismissed.seen"; echo $?)"
+  e2e_has "e2e second opinion: distinct result" "PASS with dismissed issues"
+  e2e_has "e2e second opinion: reason 1" "works as designed"
+  e2e_has "e2e second opinion: reason 2" "already covered"
+  e2e_protocol "e2e second opinion"
+}
+
+test_e2e_second_opinion_reraised() {
+  e2e_setup
+  fake_out 1 "$(v_revise "$BUG1")"
+  fake_out 2 "$NR1"
+  fake_out 3 "$(v_revise "$BUG1")"
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e reraised: exit 1"
+  assert_eq 3 "$E_CALLS" "e2e reraised: no cycle"
+  e2e_stop "e2e reraised" "suspected repetition (same blocking findings as iteration 1)"
+  e2e_has "e2e reraised: dismissed still listed" "works as designed"
+}
+
+test_e2e_second_opinion_only_once() {
+  e2e_setup
+  fake_out 1 "$(v_revise "$BUG1")"
+  fake_out 2 "$NR1"
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P2 src/b.sh another problem')"
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 NOT_REAL guarded upstream\nSDD-LOOP-REVISED: 0 1 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e only once: exit 1"
+  assert_eq 4 "$E_CALLS" "e2e only once: no third verify"
+  e2e_stop "e2e only once" "no confirmed defects"
+  e2e_has "e2e only once: label" "dismissed by investigation, pending developer decision"
+  e2e_has "e2e only once: reason" "guarded upstream"
+}
+
+# A new finding in the second opinion is fixed; later verifies keep receiving the list.
+test_e2e_second_opinion_new_finding() {
+  e2e_setup
+  fake_out 1 "$(v_revise "$BUG1")"
+  fake_out 2 "$NR1"
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P2 src/b.sh another problem')"
+  fake_hook 4 'echo fixed > fix.txt'
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 FIXED repaired\nSDD-LOOP-REVISED: 1 0 1\n'
+  fake_out 5 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e new finding: exit 0"
+  assert_eq 5 "$E_CALLS" "e2e new finding: five calls"
+  assert_true "e2e new finding: last verify gets the list" \
+    "$(printf '%s\n' "$E_LOG" | sed -n 5p | grep -qF -- '--loop --dismissed '; echo $?)"
+  e2e_has "e2e new finding: distinct result" "PASS with dismissed issues"
+}
+
+test_e2e_second_opinion_gate_fail() {
+  e2e_setup '`false`'
+  fake_out 1 "$(v_revise "$BUG1")"
+  fake_out 2 "$NR1"
+  fake_out 3 "$(v_pass)"
+  fake_out 4 'SDD-LOOP-DISPOSITION: 1 NOT_REAL flaky\nSDD-LOOP-REVISED: 0 1 1\n'
+  e2e_run
+  assert_eq 1 "$E_RC" "e2e second opinion gate fail: exit 1"
+  assert_eq 4 "$E_CALLS" "e2e second opinion gate fail: verify, revise, verify, revise"
+  e2e_stop "e2e second opinion gate fail" "no confirmed defects"
+  e2e_has "e2e second opinion gate fail: runner verdict" "VERDICT: FAIL"
+  e2e_has "e2e second opinion gate fail: first dismissal kept" "works as designed"
 }
 
 test_e2e_no_progress() {
@@ -2425,7 +2494,11 @@ test_e2e_pass_first_iteration
 test_e2e_revise_then_pass
 test_e2e_max_iterations
 test_e2e_repetition
-test_e2e_no_confirmed_defects
+test_e2e_second_opinion_pass
+test_e2e_second_opinion_reraised
+test_e2e_second_opinion_only_once
+test_e2e_second_opinion_new_finding
+test_e2e_second_opinion_gate_fail
 test_e2e_no_progress
 test_e2e_tests_fail_after_revise
 test_e2e_final_gate_fail
@@ -2686,10 +2759,21 @@ test_e2e_issue_log_discrepancies() {
   il_e2e_setup
   fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
   fake_out 2 'SDD-LOOP-DISPOSITION: 1 NOT_REAL works as designed\nSDD-LOOP-REVISED: 0 1 1\n'
+  fake_out 3 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
   e2e_run
   assert_eq 1 "$E_RC" "e2e log dismissed: exit 1"
   e2e_log_has "e2e log dismissed: label" "dismissed by investigation, pending developer decision"
   e2e_log_has "e2e log dismissed: reason" "works as designed"
+  # second opinion agrees: success, the log still lists the dismissed issue
+  il_e2e_setup
+  fake_out 1 "$(v_revise 'SDD-LOOP-ISSUE: 1 P1 src/a.sh a bug')"
+  fake_out 2 'SDD-LOOP-DISPOSITION: 1 NOT_REAL works as designed\nSDD-LOOP-REVISED: 0 1 1\n'
+  fake_out 3 "$(v_pass)"
+  e2e_run
+  assert_eq 0 "$E_RC" "e2e log second opinion: exit 0"
+  e2e_log_has "e2e log second opinion: status" "Verified"
+  assert_false "e2e log second opinion: nothing was fixed" "$(grep -q 'Verified after fixes' "$E_LOGFILE"; echo $?)"
+  e2e_log_has "e2e log second opinion: dismissed listed" "works as designed"
   # failed test gate: revise says the failure is not real -> stop, the log names it
   il_e2e_setup "$LOG_ORIG" '`test -f ok.flag`'
   fake_out 1 "$(v_pass)"
