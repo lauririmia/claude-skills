@@ -711,6 +711,12 @@ render_verification() {
           printf -- '- FIXED: %s\n' "$(md_inline "$line")"
         done < "$LOOP_FIXED_FILE"
       fi
+      if [ -f "${LOOP_DISMISSED_FILE:-}" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+          [ -n "$line" ] || continue
+          printf -- '- dismissed by investigation: %s\n' "$(md_inline "$line")"
+        done < "$LOOP_DISMISSED_FILE"
+      fi
       if [ -f "${IT_P3:-}" ]; then
         while IFS=$'\t' read -r t k title || [ -n "$t" ]; do
           [ -n "$t$k$title" ] || continue
@@ -777,7 +783,7 @@ update_issue_log() {
     return 2
   fi
   case "${FIN_CODE:-}" in
-    0) if [ -n "${LOOP_REVISE_RAN:-}" ]; then outcome="Verified after fixes"; else outcome="Verified"; fi ;;
+    0) if [ -n "${LOOP_REVISE_RAN:-}" ] && { [ ! -f "${LOOP_FIXED_FILE:-}" ] || [ -s "$LOOP_FIXED_FILE" ]; }; then outcome="Verified after fixes"; else outcome="Verified"; fi ;;
     1) outcome="Discrepancies remain" ;;
     *) _vrl_err "no issue-log outcome for exit code '${FIN_CODE:-}'"; return 2 ;;
   esac
@@ -2228,6 +2234,12 @@ _iter_final_gate() {
   PENDING_TEST_FILE=""
   MANUAL_CHECKS_FILE="$TMP_DIR/manual-checks"
   extract_manual_checks "$PLAN_ABS" > "$MANUAL_CHECKS_FILE" 2>/dev/null || : > "$MANUAL_CHECKS_FILE"
+  if [ -s "$LOOP_DISMISSED_FILE" ]; then
+    _iter_report
+    report_write "- Issues dismissed by investigation during this run (check them before merging):
+$(_report_list "$LOOP_DISMISSED_FILE")"
+    _iter_stop 0 "PASS with dismissed issues: no confirmed blocking issues and the Feature tests pass (the full suite is left to sdd:finalize)" tests
+  fi
   _iter_stop 0 "no blocking issues and the Feature tests pass (the full suite is left to sdd:finalize)" tests
 }
 
@@ -2269,7 +2281,7 @@ _VRL_CLAUDE=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 CLAUDE_CODE_DISABLE_CRON
 # iteration <k>: spec "One iteration k", steps 1-8. Returns 0 to go on with
 # iteration k+1; every stop goes through finalize and does not return.
 iteration() {
-  local k="$1" d="$TMP_DIR" uuid vout verr issues errf j pre post prehead rout rerr rprompt
+  local k="$1" d="$TMP_DIR" uuid vout verr issues errf j pre post prehead rout rerr rprompt vprompt
   TESTFAIL_ISSUE_N=""; GATE_FAILED=""
   IT_SESSION=""; IT_RAW="n/a"; IT_DECISION="n/a"
   IT_BLK="$d/iter.$k.blocking.tsv"; IT_P3="$d/iter.$k.p3.tsv"
@@ -2291,9 +2303,17 @@ iteration() {
   write_manifest "$PRE_CHILD_MANIFEST" || _iter_stop 2 "cannot fingerprint the repository before verify" fingerprint
   SDD_LOOP_PHASE=verify
   vout="$d/verify.$k.out"; verr="$d/verify.$k.err"
+  vprompt="/sdd:verify $PLAN_REL --loop"
+  # After the second opinion was asked for, every verify gets the dismissed list.
+  if [ -n "${SECOND_OPINION:-}" ]; then
+    case "$LOOP_DISMISSED_FILE" in
+      *"'"*|*$'\n'*) _iter_stop 2 "the dismissed list path contains a quote or newline" verify ;;
+    esac
+    vprompt="$vprompt --dismissed '$LOOP_DISMISSED_FILE'"
+  fi
   run_child "$(_vrl_child_timeout "$TIMEOUT_MIN")" "$vout" "$verr" \
     "${_VRL_CLAUDE[@]}" -p --session-id "$uuid" --plugin-dir "$PLUGIN_DIR" \
-    --permission-mode bypassPermissions --output-format text "/sdd:verify $PLAN_REL --loop" \
+    --permission-mode bypassPermissions --output-format text "$vprompt" \
     || _iter_stop 2 "cannot start the verify call" verify
   _iter_postconditions verify
   if [ "$CHILD_TIMED_OUT" = 1 ]; then
@@ -2400,7 +2420,14 @@ iteration() {
     _iter_report
     report_write "- Issues dismissed by investigation, pending developer decision:
 $(_report_list "$d/iter.$k.dismissed")"
-    _iter_stop 1 "no confirmed defects" revise
+    # One second opinion per run: the next verify judges the dismissals. A dismissed
+    # test failure is not eligible, because the failing test would still block the gate.
+    if [ -n "${SECOND_OPINION:-}" ] || [ -n "$TESTFAIL_ISSUE_N" ]; then
+      _iter_stop 1 "no confirmed defects" revise
+    fi
+    SECOND_OPINION=1
+    report_write "- Next: a second-opinion verify judges the dismissed issues."
+    return 0
   fi
   if cmp -s "$pre" "$post"; then
     UNVERIFIED_REVISE_K=""
@@ -2493,6 +2520,7 @@ main() {
   unset CLAUDECODE
   ITER=0
   PENDING_TEST_FILE=""
+  SECOND_OPINION=""
   while :; do
     ITER=$((ITER + 1))
     iteration "$ITER"

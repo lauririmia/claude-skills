@@ -191,4 +191,11 @@ test_verify_loop_mode
 test_revise_loop_mode
 test_refine_skill
 
+# sdd:refine rejects words between the Feature tests segments, so plan must say how
+# to separate them; verify must accept the loop's second-opinion argument.
+assert_true "plan: Feature tests separator" \
+  "$(grep -qF 'Separate the Feature tests segments with `, ` only' "$TESTS_DIR/../../skills/plan/SKILL.md"; echo $?)"
+assert_true "verify: second-opinion argument" \
+  "$(grep -qF -- '<plan-path> --loop --dismissed' "$TESTS_DIR/../../skills/verify/SKILL.md"; echo $?)"
+
 test_summary

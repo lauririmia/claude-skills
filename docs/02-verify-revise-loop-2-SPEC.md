@@ -75,8 +75,18 @@ Known limitation: if the runner itself is stopped or unresponsive and is `KILL`e
    `claude -p --resume <uuid> --plugin-dir <plugin-dir> --permission-mode bypassPermissions --output-format text "/sdd:revise --loop"`
    From the moment revise starts, the working tree counts as potentially changed-but-unverified until a later verify judges it.
    Validation (stdout only): the allowed reserved lines are `SDD-LOOP-DISPOSITION: <n> FIXED|NOT_REAL <reason>` — exactly one per blocking ordinal of this iteration, no ordinal of a P3 or unknown issue, no duplicates; `reason` non-empty, in English — and `SDD-LOOP-REVISED:`, exactly once, as the last non-empty line, either `SDD-LOOP-REVISED: <fixed> <not_real> <total>` (non-negative integers that must match the counted dispositions and the number of blocking issues) or `SDD-LOOP-REVISED: ERROR <reason>` (then no completeness check). Anything else, `ERROR`, or a non-zero exit → stop, exit 2.
-7. **Outcomes of revise.** `fixed = 0` → stop "no confirmed defects", exit 1, listing the dismissed issues with revise's reasons, labeled "dismissed by investigation, pending developer decision". Manifest unchanged → stop "no progress", exit 1. Otherwise run the tests (runner call through the wrapper, under `--test-timeout`, see "Tests"): `PASS` → iteration k+1; `FAIL` → stop "tests failing after revise", exit 1; `ERROR`, inconsistent output or timeout → stop, exit 2.
-8. **Final test gate** (step 3 found no blocking issues, including on iteration 1). Record the manifest, run the tests: `PASS` with the manifest unchanged by the test run → stop with success, exit 0; `PASS` but the test run changed the repo → stop "tests modified the repository", exit 2; `FAIL` → stop "verify found no blocking issues but tests fail", exit 1; `ERROR`/timeout → exit 2.
+7. **Outcomes of revise.** `fixed = 0` → the dismissed issues are listed with revise's reasons, labeled "dismissed by investigation, pending developer decision"; then a **second opinion** (below), or, if it was already used in this run or a dismissed issue is the failing test gate, stop "no confirmed defects", exit 1. Manifest unchanged → stop "no progress", exit 1. Otherwise run the tests (runner call through the wrapper, under `--test-timeout`, see "Tests"): `PASS` → iteration k+1; `FAIL` → stop "tests failing after revise", exit 1; `ERROR`, inconsistent output or timeout → stop, exit 2.
+8. **Final test gate** (step 3 found no blocking issues, including on iteration 1). Record the manifest, run the tests: `PASS` with the manifest unchanged by the test run → stop with success, exit 0 ("PASS with dismissed issues" if any issue was dismissed during the run); `PASS` but the test run changed the repo → stop "tests modified the repository", exit 2; `FAIL` → stop "verify found no blocking issues but tests fail", exit 1; `ERROR`/timeout → exit 2.
+
+### Second opinion
+
+A revise that rejects every blocking issue must not approve its own rejections, and must not end a run that has no confirmed defect without a verdict. Once per run, when `fixed = 0` and no dismissed issue is the failing test gate, the loop goes on to the next iteration, and from then on every verify is called as `"/sdd:verify <plan> --loop --dismissed '<file>'"` (the cumulative `TYPE KEY title: reason` list, in the private temp dir). That verify reviews independently, leaves out a finding whose listed reason holds, and reports it again if the reason does not hold. Outcomes:
+
+- no blocking issues → final test gate (step 8);
+- the same findings reported again → stop "suspected repetition" (step 4), exit 1: the developer decides, no cycle;
+- other blocking issues → revise as usual; a further `fixed = 0` stops "no confirmed defects", exit 1.
+
+A success with a non-empty dismissed list exits `0`, with the stop reason starting "PASS with dismissed issues", and the list (with reasons) is in the report and in the issue log.
 
 ### Change manifest and progress
 
@@ -103,7 +113,7 @@ Fixtures from real plans in this repo (e.g. `docs/01-test-runner-script-3-PLAN.m
 
 Only for issue-derived plans (`...-PLAN-<N>.md`) whose `ISSUE-N-LOG.md` exists (located like verify's Algorithm B; never created). Division of responsibility: `revise` in loop mode still updates `## What was built` (and `## What's new in the app`) as today when a fix warrants it; loop-mode `verify` and `revise` never touch `## Verification`; the script owns `## Verification` alone and replaces its content once, at the stop, from the authoritative outcome:
 
-- exit 0 → `Verified` (no revise ran) or `Verified after fixes` (at least one revise), with a bullet per issue revise marked FIXED during the run (from the dispositions) and, labeled non-blocking, a bullet per P3 finding of the **final** verify only (earlier P3s stay in the run report).
+- exit 0 → `Verified` (nothing was fixed) or `Verified after fixes` (at least one issue FIXED), with a bullet per issue revise marked FIXED during the run (from the dispositions), a bullet per dismissed issue with its reason and, labeled non-blocking, a bullet per P3 finding of the **final** verify only (earlier P3s stay in the run report).
 - exit 1 → `Discrepancies remain`, with: the stop reason as the first bullet; the last verified blocking issues; dismissed issues labeled "dismissed by investigation, pending developer decision"; on a test failure, the failed test gate itself as the outstanding blocker, with the failed commands read from `<run-dir>/results` (lines `<id> <exit> <cmd>`; a line with a non-zero exit is a failure; if the file is missing or a line is malformed, the bullet says "failed commands unavailable, see <run-dir>") and the run-dir path; and the unverified-changes note where applicable.
 - exit 2 / interrupted → left unchanged.
 
@@ -121,7 +131,7 @@ Rules: everything outside the `## Verification` section's content is preserved b
 
 ### Loop mode in `verify`
 
-- Grammar: loop mode only when the arguments are exactly `<plan-path> --loop` (two whitespace-separated tokens, `--loop` last).
+- Grammar: loop mode only when the arguments are exactly `<plan-path> --loop` (two whitespace-separated tokens, `--loop` last), or `<plan-path> --loop --dismissed '<file>'` (second opinion).
 - Steps 1–5 run as today. Every point where the skill would ask the user becomes `SDD-LOOP-VERDICT: ERROR <reason>`: base branch not determinable (Step 1b), Codex unavailable / non-zero exit / timeout (Step 3), a failed or unavailable subagent dispatch or incomplete review (Step 2).
 - Step 6 (issue log) and Step 7 (finalize offer) are skipped — the script owns the `## Verification` section.
 - After the usual report, it emits `SDD-LOOP-BASE: <branch> <commit>` (the base it resolved in Step 1b and reviewed against), then one `SDD-LOOP-ISSUE:` line per issue from Steps 2–4, numbered `1, 2, …` in order, then `SDD-LOOP-VERDICT:` as the final line. Titles are in English. Verify must not modify tracked or untracked files other than its Step 1b `git add -N` registrations (the script enforces this). Key: Codex → the file path from `— path:lines` (lines dropped; `unknown` if absent); DoD → the item label, spaces replaced by `-`; PLAN → the affected file path, or `plan`. PASS/REVISE is decided as today; the script makes the blocking decision.
