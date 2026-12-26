@@ -198,4 +198,10 @@ assert_true "plan: Feature tests separator" \
 assert_true "verify: second-opinion argument" \
   "$(grep -qF -- '<plan-path> --loop --dismissed' "$TESTS_DIR/../../skills/verify/SKILL.md"; echo $?)"
 
+# The same check as the loop's runs when a plan is written and before it is used.
+for f in plan implement revise; do
+  assert_true "$f: runs check-test-commands.sh" \
+    "$(grep -qF 'scripts/check-test-commands.sh' "$TESTS_DIR/../../skills/$f/SKILL.md"; echo $?)"
+done
+
 test_summary

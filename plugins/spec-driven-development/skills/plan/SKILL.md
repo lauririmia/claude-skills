@@ -133,9 +133,10 @@ Use the `Skill` tool to invoke `superpowers:writing-plans` with these overrides:
 >
 > **OVERRIDE 5 — plan writing & review:** When the plan is ready to be written:
 > 1. Before writing, calculate `<file-id>` using Algorithm A (Step 1) if not already computed. Apply OVERRIDE 8's Task N/TOTAL numbering to every task heading, then write the plan directly to `docs/<feature-id>-<idea-slug>-<file-id>-PLAN.md` (or `PLAN-N.md`) without displaying its full content in the console. Just confirm the path.
-> 2. Tell the user: *"Plan written to `docs/<feature-id>-<idea-slug>-<file-id>-PLAN.md`. Please review it and let me know if you have any changes or if you approve."*
-> 3. If the user provides feedback, update the file accordingly — including reapplying OVERRIDE 8 and OVERRIDE 9 if the tasks changed — and ask again.
-> 4. When the user explicitly approves (e.g. "looks good", "approve", "done", "ok"), return control — do NOT commit here.
+> 2. Check the `## Test Commands` section with the script `sdd:refine` relies on: `bash "<base>/../../scripts/check-test-commands.sh" "<plan-path>"` (`<base>` is this skill's "Base directory for this skill"). If it reports a format error, fix the plan and run it again until it prints `test commands: OK`; never change what a command does to get there. An error that says `TO CONFIRM` stays: tell the user `sdd:refine` cannot run until that command is filled in. Run it again after every later change to the section.
+> 3. Tell the user: *"Plan written to `docs/<feature-id>-<idea-slug>-<file-id>-PLAN.md`. Please review it and let me know if you have any changes or if you approve."*
+> 4. If the user provides feedback, update the file accordingly — including reapplying OVERRIDE 8 and OVERRIDE 9 if the tasks changed — and ask again.
+> 5. When the user explicitly approves (e.g. "looks good", "approve", "done", "ok"), return control — do NOT commit here.
 
 > **OVERRIDE 7 — granularity:** A granularity was determined above this invocation (auto-selected Balanced, or the user's explicit choice). Include that choice **verbatim** here (e.g. "OVERRIDE 7 — granularity: the user chose 'Balanced — one step per logical unit of work'; size all plan steps accordingly"), since writing-plans is an invoked skill, not a typed API — the constraint only takes effect if it is literally present in this prompt.
 
